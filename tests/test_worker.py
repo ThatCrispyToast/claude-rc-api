@@ -422,6 +422,8 @@ def test_a_file_is_uploaded_as_the_one_part_of_a_form(monkeypatch):
     assert b"Content-Type: text/plain\r\n" in seen[1][2]["content"]
     rc.upload_file("notes", b"hi")
     assert b"Content-Type: application/octet-stream\r\n" in seen[2][2]["content"]  # a name that says nothing
+    rc.upload_file("circle.svg", b"<svg/>")  # a picture claude.ai refuses as one, and takes as a file
+    assert b"Content-Type: application/octet-stream\r\n" in seen[3][2]["content"]
     with pytest.raises(APIError) as refused:
         rc.upload_file("big.bin", b"too long")
     assert refused.value.status == 413

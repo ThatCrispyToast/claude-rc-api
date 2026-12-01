@@ -80,6 +80,10 @@ _MAX_POLL_INTERVAL = 2.0
 # The CLI's floor between lazy trusted-device enrollments, per process (each
 # one emails the account owner).
 _ENROLL_RETRY_S = 300.0
+
+# The pictures claude.ai's file store takes as pictures. A file of any other
+# image type sent as one (an SVG, say) is refused: 400, "Error processing image".
+_PICTURES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _enrollment_lock = threading.Lock()
 _last_enrollment = float("-inf")  # time.monotonic()
 
@@ -495,9 +499,13 @@ class RemoteControlClient:
         file card from it (API_REFERENCE.md §5.3). The answer also has
         ``file_kind``, ``image`` for what the app shows as a picture and
         ``blob`` for anything else. ``media_type`` defaults to what the name
-        suggests. Raises :class:`APIError` for a file claude.ai refuses (413
-        for one too large)."""
-        media_type = media_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
+        suggests, unless that is a picture claude.ai can't read as one, which
+        goes as a plain file. Raises :class:`APIError` for a file claude.ai
+        refuses (413 for one too large)."""
+        if media_type is None:
+            media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            if media_type.startswith("image/") and media_type not in _PICTURES:
+                media_type = "application/octet-stream"
         boundary = uuid.uuid4().hex
         shown = name.replace("\r", "").replace("\n", "").replace("\\", "\\\\").replace('"', '\\"')
         head = (

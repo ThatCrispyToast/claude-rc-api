@@ -784,7 +784,11 @@ account's OAuth login, not the worker token: `POST /api/oauth/file_upload`, a
 `multipart/form-data` body with one part, `file` (its `filename` and
 `Content-Type`), answers **201** `{file_uuid, file_name, file_kind,
 size_bytes, media_type, created_at, …}`. `file_kind` is `image` for what the
-app shows as a picture and `blob` for anything else. `upload_file()` does it,
+app shows as a picture and `blob` for anything else. Only PNG, JPEG, GIF and
+WebP are taken as pictures: an SVG sent as `image/svg+xml` is refused (400,
+`image_processing_failed`), and sent as `application/octet-stream` it is a
+`blob` (verified 2026-12-01). `upload_file()` does it, sending any other
+picture as a plain file,
 and `download_file()` reads the same bytes back. The `file_uuid` then goes in
 the transcript, in the result of a `SendUserFile` call (§5.3), which is all
 Claude Code's tool of that name is. From the binary, not exercised: a file
