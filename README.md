@@ -439,3 +439,9 @@ straight from git and wraps `RemoteControlClient` in a JSON + SSE HTTP bridge.
 It imports `client`, `credentials`, and `events` (prompt answers, side
 questions, the session metadata) and resolves this repo's default branch on each
 fresh `uv` install, so keep those three backwards-compatible.
+
+## License
+
+[MITNC-1.0](LICENSE) (MIT + NO CLAUDE). Outside contributions merged
+before 2026-12-19 were made under the [MIT License](LICENSE-MIT), and that code
+remains available under it.
