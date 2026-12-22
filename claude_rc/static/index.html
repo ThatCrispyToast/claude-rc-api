@@ -207,8 +207,8 @@
             <select id="sel-model">
               <option value="">—</option>
               <option>claude-fable-5-2</option>
-              <option>claude-opus-5-5</option>
-              <option>claude-sonnet-5-5</option>
+              <option>claude-opus-5-6</option>
+              <option>claude-sonnet-5-6</option>
               <option>claude-haiku-5-5</option>
             </select>
           </label>
@@ -216,6 +216,7 @@
             <select id="sel-perm">
               <option value="">—</option>
               <option>default</option>
+              <option>auto</option>
               <option>plan</option>
               <option>acceptEdits</option>
               <option>bypassPermissions</option>
@@ -544,7 +545,7 @@ function renderHeader(s) {
   $("btn-archive").textContent = isArchived(s) ? "Unarchive" : "Archive";
 }
 // The newest system/init|status says what the worker is running right now —
-// permission mode in particular is on no session field.
+// permission mode in particular is on no session field that follows it.
 function applyWorkerState(state) {
   if (!state) return;
   if (state.model) pickOption("sel-model", state.model);

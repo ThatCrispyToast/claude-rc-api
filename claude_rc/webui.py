@@ -18,7 +18,12 @@ or programmatically::
 Security: the server talks to the private API with *your* OAuth token and does
 no authentication of its own, so it binds to ``127.0.0.1`` by default. Anyone who
 can reach the bound address can read and steer your sessions — only expose it
-beyond localhost if you know what you are doing.
+beyond localhost if you know what you are doing. A web page open in the same
+browser can reach it too, so it doesn't let one in: it refuses requests that name
+another origin (browsers name it on every POST) and won't be shown in a frame. On
+a loopback address it also refuses any host name but its own, since a site can
+point a name of its own at 127.0.0.1. A proxy in front of it has to pass the Host
+header on unchanged, and its name goes in ``allow_hosts``.
 
 HTTP surface (all JSON unless noted):
 
@@ -43,13 +48,15 @@ HTTP surface (all JSON unless noted):
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
+import socket
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Iterable, Optional
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from .client import APIError, ControlRejected, ControlTimeout, RemoteControlClient
 from .credentials import CredentialsError, load_credentials, load_org_uuid
@@ -58,6 +65,7 @@ from .events import RC, Event
 _STATIC = Path(__file__).parent / "static"
 _PAGE = _STATIC / "index.html"
 _LIST_LIMIT = 50  # sessions per sidebar fetch
+_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # --- route patterns (path is matched against these, first hit wins) --------
 _SID = r"(?P<sid>[^/]+)"
@@ -74,6 +82,18 @@ _R_EFFORT = re.compile(rf"^/api/sessions/{_SID}/effort$")
 _R_MARK = re.compile(rf"^/api/sessions/{_SID}/mark_read$")
 _R_PIN = re.compile(rf"^/api/sessions/{_SID}/pin$")
 _R_ARCHIVE = re.compile(rf"^/api/sessions/{_SID}/(?P<action>archive|unarchive)$")
+
+
+def host_name(given: str) -> str:
+    """The host name in ``given``: a bare name or address, or one as it stands in
+    a URL, port and all. ValueError if there is none."""
+    try:
+        return str(ipaddress.IPv6Address(given))
+    except ValueError:
+        name = urlsplit(given if "//" in given else f"//{given}").hostname
+    if not name:
+        raise ValueError(f"no host name in {given!r}")
+    return name
 
 
 def event_to_dict(ev: Event) -> dict:
@@ -109,10 +129,16 @@ def event_to_dict(ev: Event) -> dict:
 class _RCServer(ThreadingHTTPServer):
     daemon_threads = True  # let long-lived SSE streams die with the process
 
-    def __init__(self, addr, handler, client: RemoteControlClient, verbose: bool):
+    def __init__(self, addr, handler, client: RemoteControlClient, verbose: bool, allow_hosts: Iterable[str] = ()):
+        if ":" in addr[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(addr, handler)
         self.rc = client
         self.verbose = verbose
+        self.loopback = ipaddress.ip_address(self.server_address[0]).is_loopback
+        # The host names requests may come in under; None: any (see the module docstring).
+        named = {host_name(h) for h in allow_hosts}
+        self.hosts = _LOOPBACK | {addr[0].lower()} | named if named or self.loopback else None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -127,6 +153,20 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
         if getattr(self.server, "verbose", False):
             super().log_message(fmt, *args)
+
+    def _from_elsewhere(self) -> bool:
+        """Whether a page that isn't this server's own is behind the request, as
+        far as it shows. Browsers name the page's origin on every POST; a plain
+        GET may name none, but it changes nothing and its answer stays out of
+        the other page's reach. A client that is no browser names none."""
+        host, origin = self.headers.get("Host") or "", self.headers.get("Origin")
+        try:
+            name = urlsplit(f"//{host}").hostname
+            elsewhere = origin is not None and urlsplit(origin).netloc.lower() != host.lower()
+        except ValueError:  # not a host at all
+            return True
+        hosts = self.server.hosts  # type: ignore[attr-defined]
+        return elsewhere or (hosts is not None and name not in hosts)
 
     def _query(self) -> dict[str, list[str]]:
         return parse_qs(urlparse(self.path).query)
@@ -174,6 +214,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         try:
+            if self._from_elsewhere():
+                return self._json({"error": "refused: not from this page"}, status=403)
             if path in ("/", "/index.html"):
                 return self._serve_page()
             if path == "/api/whoami":
@@ -208,6 +250,8 @@ class _Handler(BaseHTTPRequestHandler):
         # desync the next request on this keep-alive connection.
         body = self._body()
         try:
+            if self._from_elsewhere():
+                return self._json({"error": "refused: not from this page"}, status=403)
             m = _R_SEND.match(path)
             if m:
                 text = (body.get("text") or "").strip()
@@ -287,6 +331,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(html)))
+        self.send_header("X-Frame-Options", "DENY")  # or a page could lay it under its own and borrow a click
         self.end_headers()
         self.wfile.write(html)
 
@@ -363,18 +408,22 @@ def serve(
     open_browser: bool = False,
     client: Optional[RemoteControlClient] = None,
     verbose: bool = False,
+    allow_hosts: Iterable[str] = (),
 ) -> None:
     """Run the control panel until interrupted (Ctrl-C).
 
     Binds to ``host:port`` and serves the single-page UI plus its JSON/SSE API.
     Reuses ``client`` if given, otherwise constructs a :class:`RemoteControlClient`
-    from your ``~/.claude`` credentials.
+    from your ``~/.claude`` credentials. ``allow_hosts`` are more host names to
+    answer under, such as a proxy's; given on a network address, they and the
+    loopback names are the only ones.
     """
     rc = client or RemoteControlClient()
-    httpd = _RCServer((host, port), _Handler, rc, verbose)
-    url = f"http://{host if host not in ('0.0.0.0', '::') else '127.0.0.1'}:{port}/"
+    httpd = _RCServer((host, port), _Handler, rc, verbose, allow_hosts)
+    name = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    url = f"http://{f'[{name}]' if ':' in name else name}:{port}/"
     print(f"claude-rc web UI  →  {url}   (Ctrl-C to stop)")
-    if host not in ("127.0.0.1", "localhost", "::1"):
+    if not httpd.loopback:
         print(
             "  ⚠ bound to a non-local address: anyone who can reach it can read and "
             "steer your Claude sessions with your credentials."

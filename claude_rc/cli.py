@@ -7,15 +7,16 @@
     claude-rc watch <session_id>     # stream events live (read-only)
     claude-rc info <session_id>      # summary, context, plan usage, git changes
     claude-rc ask <session_id> "what are you stuck on?"   # side question
-    claude-rc send <session_id> "run the tests"   # send a message, print the reply
+    claude-rc send <session_id> "run the tests"   # send a message, print the reply (--file attaches one)
+    claude-rc output <session_id> <task_id>       # what a background command has printed
     claude-rc repl <session_id>      # interactive chat with a live session
     claude-rc rename <session_id> "new title"
     claude-rc pin <session_id>       # pin it in claude.ai/code's sidebar (unpin undoes it)
     claude-rc web                    # browser control panel for all sessions
 
 `send`, `repl`, `rename`, `pin`, and `web` change live sessions — only use them
-on sessions you started with `claude remote-control`. `ask` and `info` query the
-worker (a side question costs a model call; neither touches the transcript).
+on sessions you started with `claude remote-control`. `ask`, `info` and `output`
+query the worker (a side question costs a model call; none touches the transcript).
 """
 
 from __future__ import annotations
@@ -23,18 +24,22 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import sys
+from pathlib import Path
 from typing import Optional
+
+import httpx
 
 from . import __version__
 from .client import PINNED_TAG, APIError, ControlRejected, ControlTimeout, RemoteControlClient
 from .credentials import CredentialsError, load_credentials, load_org_uuid
+from .webui import host_name
 
 try:  # optional pretty output
     from rich.console import Console
     from rich.markup import escape as _escape
     from rich.table import Table
 
-    _console: Optional["Console"] = Console()
+    _console: Optional["Console"] = Console(emoji=False)  # `app.py:100: error` is no place for one
 except Exception:  # pragma: no cover - rich optional
     _console = None
 
@@ -159,13 +164,20 @@ def cmd_info(args) -> int:
             _print(_esc(f"summary : {summary.get('needs_action') or summary.get('status_detail') or '-'}"))
         if s.get("connection_status") != "connected":
             return 0  # the controls below need a connected worker
-        usage = rc.get_usage(args.session_id)
-        for limit in (usage.get("rate_limits") or {}).get("limits") or []:
-            _print(f"plan    : {limit.get('kind')} {limit.get('percent')}% (resets {limit.get('resets_at')})")
-        diff = rc.get_workspace_diff(args.session_id)
-        if diff:
-            st = diff.get("stats") or {}
-            _print(f"changes : {st.get('filesCount', 0)} files +{st.get('linesAdded', 0)} -{st.get('linesRemoved', 0)}")
+        # A worker may serve one of these and not the other, so each stands alone.
+        try:
+            usage = rc.get_usage(args.session_id)
+            for limit in (usage.get("rate_limits") or {}).get("limits") or []:
+                _print(_esc(f"plan    : {limit.get('kind')} {limit.get('percent')}% (resets {limit.get('resets_at')})"))
+        except (ControlRejected, ControlTimeout) as e:
+            _print(_esc(f"plan    : unavailable ({e})"))
+        try:
+            diff = rc.get_workspace_diff(args.session_id)
+            if diff:
+                st = diff.get("stats") or {}
+                _print(f"changes : {st.get('filesCount', 0)} files +{st.get('linesAdded', 0)} -{st.get('linesRemoved', 0)}")
+        except (ControlRejected, ControlTimeout) as e:
+            _print(_esc(f"changes : unavailable ({e})"))
         _print(f"worker  : Claude Code {meta.get('container_cc_version', '?')}")
     return 0
 
@@ -194,9 +206,24 @@ def cmd_pin(args) -> int:
 
 
 def cmd_send(args) -> int:
+    try:
+        files = [(Path(f).name, Path(f).read_bytes()) for f in args.file]
+    except OSError as e:
+        _print(_esc(f"cannot attach {e.filename}: {e.strerror}"))
+        return 1
     with RemoteControlClient() as rc:
-        for e in rc.send_and_collect(args.session_id, args.message):
+        stored = [rc.upload_file(name, data) for name, data in files]
+        for e in rc.send_and_collect(args.session_id, args.message, attachments=stored):
             _render_event(e)
+    return 0
+
+
+def cmd_output(args) -> int:
+    with RemoteControlClient() as rc:
+        out = rc.get_task_output(args.session_id, args.task_id)
+    if out.get("truncated"):
+        print(f"(the end of {out.get('total_bytes')} bytes)", file=sys.stderr)
+    sys.stdout.write(out.get("output") or "")  # as printed: it may hold rich markup or escapes
     return 0
 
 
@@ -223,6 +250,7 @@ def cmd_web(args) -> int:
         port=args.port,
         open_browser=not args.no_open,
         verbose=args.verbose,
+        allow_hosts=args.allow_host,
     )
     return 0
 
@@ -241,10 +269,16 @@ def _render_event(e) -> None:
         if body:
             _print(f"[cyan]user[/cyan]> {body}" if _console else f"user> {body}")
     elif t == "result":
-        _print(f"[dim]— turn complete ({e.subtype})[/dim]" if _console else f"— turn complete ({e.subtype})")
+        line = _esc(f"— turn complete ({e.subtype})")
+        _print(f"[dim]{line}[/dim]" if _console else line)
     elif t == "system" and e.subtype == "init":
-        model = e.payload.get("model", "?")
-        _print(f"[dim]· session init (model={model})[/dim]" if _console else f"· session init (model={model})")
+        line = _esc(f"· session init (model={e.payload.get('model', '?')})")
+        _print(f"[dim]{line}[/dim]" if _console else line)
+    elif t == "system" and e.subtype in ("task_started", "task_notification"):
+        # The id is what `claude-rc output` takes.
+        what = e.payload.get("description" if e.subtype == "task_started" else "status")
+        line = _esc(f"· task {e.payload.get('task_id')}: {what or e.subtype.removeprefix('task_')}")
+        _print(f"[dim]{line}[/dim]" if _console else line)
     elif e.is_blocking_control:
         what = _esc((e.payload.get("request") or {}).get("tool_name") or e.control_subtype)
         _print(f"[magenta]⚠ needs you: {what}[/magenta]" if _console else f"⚠ needs you: {what}")
@@ -299,7 +333,13 @@ def build_parser() -> argparse.ArgumentParser:
     ps = sub.add_parser("send", help="send a message and print the reply")
     ps.add_argument("session_id")
     ps.add_argument("message")
+    ps.add_argument("--file", action="append", default=[], metavar="PATH", help="attach a file (repeatable)")
     ps.set_defaults(func=cmd_send)
+
+    po = sub.add_parser("output", help="the end of what a background command has printed")
+    po.add_argument("session_id")
+    po.add_argument("task_id", help="as `watch` and `events` print it")
+    po.set_defaults(func=cmd_output)
 
     pr = sub.add_parser("repl", help="interactive chat with a live session")
     pr.add_argument("session_id")
@@ -308,6 +348,9 @@ def build_parser() -> argparse.ArgumentParser:
     pweb = sub.add_parser("web", help="launch the browser control panel")
     pweb.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     pweb.add_argument("--port", type=int, default=8765, help="port (default: 8765)")
+    pweb.add_argument("--allow-host", action="append", default=[], metavar="NAME", type=host_name,
+                      help="answer under this host name and localhost only, for a proxy in front that "
+                           "passes the Host header on unchanged (repeatable)")
     pweb.add_argument("--no-open", action="store_true", help="don't open a browser window")
     pweb.add_argument("--verbose", action="store_true", help="log HTTP requests")
     pweb.set_defaults(func=cmd_web)
@@ -326,6 +369,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     except APIError as e:
         _print(_esc(f"api error: {e}"))
+        return 1
+    except httpx.HTTPError as e:
+        _print(_esc(f"network error: {str(e) or type(e).__name__}"))
         return 1
     except KeyboardInterrupt:
         return 130

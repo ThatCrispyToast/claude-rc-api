@@ -1,11 +1,12 @@
 """Offline tests for the worker side: a stub seat and a scripted `/worker` API."""
 import itertools
 import json
+import threading
 
 import httpx
 import pytest
 
-from claude_rc import RemoteControlClient, RemoteControlWorker, WorkerEvicted
+from claude_rc import CredentialsError, RemoteControlClient, RemoteControlWorker, WorkerEvicted
 from claude_rc.client import APIError
 from claude_rc.events import (
     Event,
@@ -427,3 +428,281 @@ def test_a_file_is_uploaded_as_the_one_part_of_a_form(monkeypatch):
     with pytest.raises(APIError) as refused:
         rc.upload_file("big.bin", b"too long")
     assert refused.value.status == 413
+
+
+# --- a server or a network that is away for a while ---------------------------------
+@pytest.fixture
+def unhurried(api, monkeypatch):
+    """The scripted worker with its backoff recorded instead of slept."""
+    worker = api[0]
+    waits = []
+    real = worker._closed.wait
+
+    def wait(timeout=None):
+        if timeout >= 3600:  # the heartbeat thread, between beats
+            return real(timeout)
+        waits.append(timeout)
+        return worker._closed.is_set()
+
+    monkeypatch.setattr(worker._closed, "wait", wait)
+    return (*api, waits)
+
+
+def _failing(seat, *failures):
+    """Make the seat's next claims raise ``failures`` before it grants one again."""
+    left, claim = list(failures), seat.bridge_session
+
+    def bridge_session(session_id, *, expected_epoch=None):
+        if left:
+            seat.claims.append(expected_epoch)
+            raise left.pop(0)
+        return claim(session_id, expected_epoch=expected_epoch)
+
+    seat.bridge_session = bridge_session
+
+
+def test_a_renewal_that_cannot_get_through_is_tried_again(unhurried):
+    """The token's end can find the network down (a laptop waking up): neither a
+    call nor the event stream dies of it."""
+    worker, seat, calls, answers, _ = unhurried
+    worker._renew_at = 0.0
+    _failing(seat, httpx.ConnectError("no route"), APIError(503, "busy"))
+    worker.send({"type": "assistant"})
+    assert seat.claims == [None, 1, 1, 1] and worker.epoch == 4
+
+    worker._renew_at = 0.0
+    _failing(seat, httpx.ConnectError("no route"))
+    answers[("GET", "/worker/events/stream")] = _sse(_envelope(1, {"type": "user", "uuid": "u"}))
+    events = worker.events()
+    assert next(events).sequence_num == 1
+    events.close()
+
+
+def test_a_renewal_is_not_done_until_the_new_epoch_knows_the_state(unhurried):
+    worker, seat, calls, answers, _ = unhurried
+    worker._renew_at = 0.0
+    answers[("PUT", "/worker")] = [httpx.Response(502), httpx.Response(200, json={})]
+    worker.send({"type": "assistant"})
+    assert seat.claims == [None, 1, 2]  # the 502 left epoch 2 unregistered, so it was renewed in turn
+    assert [(p, token) for m, p, token, _ in calls[-3:]] == [
+        ("/worker", "jwt-2"), ("/worker", "jwt-3"), ("/worker/events", "jwt-3")]
+
+
+def test_a_401_that_a_new_token_does_not_cure_raises(unhurried):
+    worker, seat, _, answers, _ = unhurried
+    answers[("POST", "/worker/events")] = httpx.Response(401, text="no")
+    with pytest.raises(APIError) as refused:
+        worker.send({"type": "assistant"})
+    assert refused.value.status == 401 and seat.claims == [None, 1]
+
+
+def test_events_outlasts_a_failing_server_but_not_a_refusal(unhurried):
+    worker, _, _, answers, waits = unhurried
+    answers[("GET", "/worker/events/stream")] = [
+        httpx.Response(502), httpx.Response(429), _sse(_envelope(1, {"type": "user"})), httpx.Response(403, text="no")]
+    got = []
+    with pytest.raises(APIError) as refused:
+        for ev in worker.events():
+            got.append(ev.sequence_num)
+    assert got == [1] and refused.value.status == 403
+    assert waits == [0.5, 1.0, 2.0]
+
+
+def test_events_can_wait_out_a_very_long_outage(unhurried):
+    """The wait stops doubling: 2 ** 1100 is no float."""
+    worker, _, _, answers, waits = unhurried
+    dials = []
+
+    def down(request):
+        dials.append(1)
+        if len(dials) > 1100:
+            return httpx.Response(403)
+        raise httpx.ConnectError("no route")
+
+    answers[("GET", "/worker/events/stream")] = down
+    with pytest.raises(APIError):
+        list(worker.events())
+    assert max(waits) == 30.0
+
+
+def test_a_refused_state_report_does_not_wedge_the_worker(unhurried):
+    """The renewal went through; only its report was refused, once."""
+    worker, seat, _, answers, _ = unhurried
+    worker._renew_at = 0.0
+    answers[("PUT", "/worker")] = [httpx.Response(400, text="no"), httpx.Response(200, json={})]
+    with pytest.raises(APIError):
+        worker.send({"type": "assistant"})
+    worker.report_state("idle")
+    worker.send({"type": "assistant"})
+    assert seat.claims == [None, 1]
+
+
+@pytest.mark.parametrize("call", ["send", "events"])
+def test_a_conflict_with_its_own_renewal_is_no_eviction(unhurried, call):
+    """A heartbeat can renew the seat while a call made as the old epoch is out."""
+    worker, seat, calls, answers, _ = unhurried
+    conflict = httpx.Response(409, json={"error": {"type": "epoch_conflict", "reason": "superseded_by_worker"}})
+
+    def late(request):
+        if worker.epoch == 1:
+            worker._renew()
+            return conflict
+        return _sse(_envelope(1, {"type": "user"})) if call == "events" else httpx.Response(200, json={"results": []})
+
+    answers[("GET", "/worker/events/stream") if call == "events" else ("POST", "/worker/events")] = late
+    if call == "send":
+        worker.send({"type": "assistant"})
+    else:
+        events = worker.events()
+        assert next(events).sequence_num == 1
+        events.close()
+    assert worker.epoch == 2 and worker._evicted is None
+
+
+def test_a_login_that_cannot_be_refreshed_for_now_is_waited_out(unhurried):
+    worker, seat, _, answers, _ = unhurried
+    down = CredentialsError("token refresh failed: HTTP 503", transient=True)
+    worker._renew_at = 0.0
+    _failing(seat, down)
+    worker.send({"type": "assistant"})
+    worker._renew_at = 0.0
+    _failing(seat, down)
+    answers[("GET", "/worker/events/stream")] = _sse(_envelope(1, {"type": "user"}))
+    events = worker.events()
+    assert next(events).sequence_num == 1
+    events.close()
+    worker._renew_at = 0.0
+    _failing(seat, CredentialsError("no longer signed in"))
+    with pytest.raises(CredentialsError):
+        next(worker.events())
+
+
+def test_a_close_that_beats_a_request_to_the_client_is_quiet(api, caplog):
+    """httpx refuses a closed client with a RuntimeError of its own."""
+    worker, _, _, answers = api
+    seat = worker._seat
+
+    def closed_meanwhile(refused=None):
+        got = seat(refused)
+        worker._closed.set()
+        worker._http.close()
+        return got
+
+    worker._seat = closed_meanwhile
+    assert list(worker.events()) == []
+    worker._closed.clear()
+    worker._heartbeat()
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("refusal", [httpx.ReadError("Bad file descriptor"), RuntimeError("the client has been closed")])
+def test_an_event_that_comes_as_the_worker_closes_is_left_for_the_next(api, caplog, refusal):
+    worker, _, _, answers = api
+    answers[("GET", "/worker/events/stream")] = _sse(_envelope(1, {"type": "user"}))
+
+    def report_delivery(event, status):
+        worker.close()
+        raise refusal
+
+    worker.report_delivery = report_delivery
+    assert list(worker.events()) == [] and caplog.records == []
+
+
+def test_closing_during_a_failing_call_gives_the_calls_own_error(api, monkeypatch):
+    worker, _, _, answers = api
+    answers[("POST", "/worker/events")] = httpx.Response(503, text="busy")
+    monkeypatch.setattr(worker._closed, "wait", lambda timeout=None: worker.close(goodbye=False))
+    with pytest.raises(APIError) as failed:
+        worker.send({"type": "assistant"})
+    assert failed.value.status == 503
+
+
+def test_a_conflict_waits_for_a_renewal_under_way(unhurried):
+    """The new epoch is the server's before it is ours: the 409 can come first."""
+    worker, seat, _, answers, _ = unhurried
+    claiming, answered, claim = threading.Event(), threading.Event(), seat.bridge_session
+
+    def bridge_session(session_id, *, expected_epoch=None):
+        claiming.set()
+        answered.wait(0.2)
+        return claim(session_id, expected_epoch=expected_epoch)
+
+    seat.bridge_session = bridge_session
+
+    def late(request):
+        if worker.epoch == 1:
+            threading.Thread(target=worker._seat, args=("jwt-1",)).start()
+            claiming.wait(5)
+            return httpx.Response(409, json={})
+        return httpx.Response(200, json={"results": []})
+
+    answers[("POST", "/worker/events")] = late
+    worker.send({"type": "assistant"})
+    assert worker.epoch == 2 and worker._evicted is None
+
+
+def test_threads_share_one_failed_renewal(unhurried):
+    worker, seat, _, _, _ = unhurried
+    worker._renew_at = 0.0
+    tries, held = [], threading.Event()
+
+    def bridge_session(session_id, *, expected_epoch=None):
+        tries.append(1)
+        held.wait(0.2)
+        raise APIError(503, "busy")
+
+    seat.bridge_session = bridge_session
+    failed = []
+
+    def call():
+        try:
+            worker._seat()
+        except APIError as e:
+            failed.append(e.status)
+
+    threads = [threading.Thread(target=call) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(5)
+    assert failed == [503] * 4 and len(tries) == 1
+
+
+@pytest.mark.parametrize("lasts, waited", [(0, [0.5, 1, 2, 4]), (14, [0.5] * 4)])
+def test_events_backs_off_unless_the_connection_lasted(unhurried, monkeypatch, lasts, waited):
+    worker, _, _, answers, waits = unhurried
+    clock = [0.0]
+
+    class Quiet(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b":keepalive\n\n"
+            clock[0] += lasts
+            raise httpx.RemoteProtocolError("cut")
+
+    dials = []
+
+    def dial(request):
+        dials.append(1)
+        return httpx.Response(200, stream=Quiet()) if len(dials) <= len(waited) else httpx.Response(403)
+
+    answers[("GET", "/worker/events/stream")] = dial
+    worker._renew_at = 1e9
+    monkeypatch.setattr("claude_rc.worker.time.monotonic", lambda: clock[0])
+    with pytest.raises(APIError):
+        list(worker.events())
+    assert waits == waited
+
+
+def test_events_delivers_what_it_cannot_acknowledge_and_any_text(unhurried):
+    worker, _, _, answers, _ = unhurried
+    said = json.dumps(_envelope(1, {"type": "user", "message": {"content": "a\u2028b\u0085c"}}), ensure_ascii=False)
+    answers[("GET", "/worker/events/stream")] = [
+        httpx.Response(200, text=f"event: client_event\nid: 1\ndata: {said}\n\n"), httpx.Response(403)]
+
+    def report_delivery(event, status):
+        raise CredentialsError("no longer signed in")
+
+    worker.report_delivery = report_delivery
+    events = worker.events()
+    assert next(events).text() == "a\u2028b\u0085c"
+    events.close()

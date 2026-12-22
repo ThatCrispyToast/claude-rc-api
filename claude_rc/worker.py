@@ -39,10 +39,20 @@ from typing import Any, Iterator
 
 import httpx
 
-from .client import ANTHROPIC_VERSION, USER_AGENT, APIError, RemoteControlClient, _STREAM_SILENCE_S
+from .client import (
+    ANTHROPIC_VERSION,
+    USER_AGENT,
+    APIError,
+    RemoteControlClient,
+    _backoff,
+    _is_transient,
+    _Renewal,
+    _STREAM_SILENCE_S,
+    _STREAM_STEADY_S,
+)
 from .credentials import CredentialsError
 from .events import Event, worker_control_response, worker_permission_request, worker_result
-from .sse import parse_sse
+from .sse import iter_sse_lines, parse_sse
 
 log = logging.getLogger(__name__)
 
@@ -91,12 +101,11 @@ class RemoteControlWorker:
         self.epoch: int | None = None
         self._timeout = timeout
         self._http = httpx.Client(timeout=timeout)
-        # Guards the grant: token, epoch, base URL and when to renew.
-        self._lock = threading.RLock()
+        # Its lock guards the grant: token, epoch, base URL and when to renew.
+        self._renewal = _Renewal()
         self._token = ""
         self._base = ""
         self._renew_at = 0.0
-        self._grants = 0  # counts claims: the event stream redials when it moves
         self._status = "idle"
         self._closed = threading.Event()
         self._evicted: WorkerEvicted | None = None
@@ -152,7 +161,7 @@ class RemoteControlWorker:
         self._http.close()
 
     def _claim(self, *, renew: bool = False) -> None:
-        with self._lock:
+        with self._renewal.lock:
             try:
                 grant = self.client.bridge_session(
                     self.session_id, expected_epoch=self.epoch if renew else None
@@ -165,12 +174,13 @@ class RemoteControlWorker:
             self.epoch = int(grant["worker_epoch"])
             self._base = f"{grant['api_base_url'].rstrip('/')}/v1/code/sessions/{self.session_id}"
             self._renew_at = time.monotonic() + float(grant["expires_in"]) - _RENEW_MARGIN_S
-            self._grants += 1
 
     def _renew(self) -> None:
         """A fresh token for the seat this worker holds. It comes with a new
-        epoch, so the worker's state is reported again under that one."""
+        epoch, so the worker's state is reported again under that one. The
+        renewal stays due until the server has answered that."""
         self._claim(renew=True)
+        renew_at, self._renew_at = self._renew_at, 0.0
         resp = self._http.put(
             f"{self._base}/worker",
             headers=self._headers(self._token),
@@ -178,7 +188,30 @@ class RemoteControlWorker:
         )
         if resp.status_code == 409:
             raise self._evict(resp.text)
+        if resp.status_code < 500 and resp.status_code not in (408, 429):
+            self._renew_at = renew_at  # answered: a refusal would only be repeated
         RemoteControlClient._ok(resp)
+
+    def _seat(self, refused: str | None = None) -> tuple[str, str, int]:
+        """What to call the worker API with: token, base URL and epoch. The
+        token is renewed first when its end is near, or when it is the one the
+        server has just ``refused`` and no other thread has renewed it since."""
+        self._renewal.run(
+            lambda: self._evicted is None and (time.monotonic() >= self._renew_at or self._token == refused),
+            self._renew,
+        )
+        with self._renewal.lock:
+            if self._evicted is not None:
+                raise self._evicted
+            return self._token, self._base, self.epoch
+
+    def _lost_seat(self, epoch: int, body: str) -> None:
+        """A 409 to a call made as ``epoch``: raises :class:`WorkerEvicted`,
+        unless another thread renewed the seat while the call was out. Then it
+        was only late, and can be made again."""
+        with self._renewal.lock:
+            if epoch == self.epoch:
+                raise self._evict(body)
 
     def _evict(self, body: str) -> WorkerEvicted:
         try:
@@ -202,37 +235,30 @@ class RemoteControlWorker:
     def _call(self, method: str, path: str, body: dict | None = None) -> Any:
         """One ``…/worker`` call as the current epoch. An expired token is
         renewed first and a 401 renews it; a dropped connection, a 429 or a
-        5xx is tried again (every call is safe to repeat: events are stored
-        once per ``uuid``); a 409 means the seat is gone."""
-        renewed = False
+        5xx, of the renewal too, is tried again (every call is safe to repeat:
+        events are stored once per ``uuid``); a 409 means the seat is gone."""
+        refused = None  # one 401 is a stale token, a second is an answer
         for attempt in range(1, _CALL_TRIES + 1):
-            with self._lock:
-                if self._evicted is not None:
-                    raise self._evicted
-                if time.monotonic() >= self._renew_at:
-                    self._renew()
-                token = self._token
-                url = self._base + path
-                payload = {"worker_epoch": self.epoch, **(body or {})}
+            final = attempt == _CALL_TRIES or self._closed.is_set()
             try:
-                resp = self._http.request(method, url, headers=self._headers(token), json=payload)
-            except httpx.TransportError:
-                if attempt == _CALL_TRIES or self._closed.is_set():
-                    raise
-                resp = None
-            if resp is not None:
-                if resp.status_code == 401 and not renewed:
-                    renewed = True
-                    with self._lock:
-                        if self._token == token:  # no other thread renewed it meanwhile
-                            self._renew()
+                token, base, epoch = self._seat(refused)
+                resp = self._http.request(
+                    method, base + path, headers=self._headers(token), json={"worker_epoch": epoch, **(body or {})}
+                )
+                if resp.status_code == 409:
+                    self._lost_seat(epoch, resp.text)
+                    if not final:
+                        continue
+                if resp.status_code == 401 and refused is None and not final:
+                    refused = token
                     continue
-                if not (resp.status_code == 429 or resp.status_code >= 500) or attempt == _CALL_TRIES:
-                    break
-            self._closed.wait(min(8.0, 0.5 * 2 ** (attempt - 1)))
-        if resp.status_code == 409:
-            raise self._evict(resp.text)
-        return RemoteControlClient._ok(resp)
+                return RemoteControlClient._ok(resp)
+            except (httpx.TransportError, APIError, CredentialsError) as e:
+                if final or not _is_transient(e):
+                    raise
+                self._closed.wait(_backoff(attempt, cap=8.0))
+                if self._closed.is_set():
+                    raise
 
     def _heartbeat(self) -> None:
         interval = _HEARTBEAT_S
@@ -242,7 +268,7 @@ class RemoteControlWorker:
                 interval = float((answer or {}).get("heartbeat_interval_seconds") or interval)
             except WorkerEvicted:
                 return  # events() raises it
-            except (httpx.HTTPError, APIError, CredentialsError) as e:
+            except (httpx.HTTPError, RuntimeError) as e:  # RuntimeError: ours, and httpx's once close() is through
                 if not self._closed.is_set():
                     log.warning("worker heartbeat for %s failed: %s", self.session_id, e)
             self._closed.wait(interval)
@@ -259,45 +285,42 @@ class RemoteControlWorker:
         ``from_sequence_num=0`` a worker gets whatever no worker has reported
         ``processed`` yet, so nothing sent while it was away is lost and
         nothing finished is repeated. Runs until :meth:`close`, redialling a
-        dropped or silent stream, and raises :class:`WorkerEvicted` when the
-        seat is taken or the session archived."""
+        stream that dropped, went silent or was refused for the moment (408,
+        429, 5xx), for as long as that takes, and raises
+        :class:`WorkerEvicted` when the seat is taken or the session
+        archived."""
         last = from_sequence_num
         attempts = 0
-        renewed = False  # for the dial in hand: a second 401 in a row is not a stale token
+        refused = None  # for the dial in hand: one 401 is a stale token, a second is an answer
         while not self._closed.is_set():
-            with self._lock:
-                if self._evicted is not None:
-                    raise self._evicted
-                if time.monotonic() >= self._renew_at:
-                    self._renew()
-                grants, token, url = self._grants, self._token, f"{self._base}/worker/events/stream"
-            headers = {**self._headers(token), "Accept": "text/event-stream"}
-            if last:
-                headers["Last-Event-ID"] = str(last)
+            opened = None
             try:
+                token, base, epoch = self._seat(refused)
+                headers = {**self._headers(token), "Accept": "text/event-stream"}
+                if last:
+                    headers["Last-Event-ID"] = str(last)
                 with self._http.stream(
-                    "GET", url, headers=headers, params={"from_sequence_num": last} if last else None,
+                    "GET", f"{base}/worker/events/stream", headers=headers,
+                    params={"from_sequence_num": last} if last else None,
                     timeout=httpx.Timeout(self._timeout, read=_STREAM_SILENCE_S),
                 ) as resp:
-                    if resp.status_code == 401 and not renewed:
-                        renewed = True
-                        with self._lock:
-                            if self._token == token:
-                                self._renew()
+                    if resp.status_code == 401 and refused is None:
+                        refused = token
                         continue
                     if resp.status_code != 200:
                         body = resp.read().decode(errors="replace")
                         if resp.status_code == 409:
-                            raise self._evict(body)
+                            self._lost_seat(epoch, body)
+                            continue
                         raise APIError(resp.status_code, body, resp.headers.get("request-id"))
-                    attempts, renewed = 0, False
+                    refused, opened = None, time.monotonic()
                     self._stream = resp
-                    for frame in parse_sse(resp.iter_lines(), heartbeats=True):
+                    for frame in parse_sse(iter_sse_lines(resp.iter_text()), heartbeats=True):
                         if self._closed.is_set():
                             return
                         if self._evicted is not None:
                             raise self._evicted
-                        if grants != self._grants:
+                        if epoch != self.epoch:
                             break  # the token was renewed: redial as the new epoch
                         if frame.event != "client_event":
                             continue
@@ -310,16 +333,24 @@ class RemoteControlWorker:
                         last = ev.sequence_num
                         try:
                             self.report_delivery(ev, "received")
-                        except (httpx.HTTPError, APIError) as e:
+                        except WorkerEvicted:
+                            raise
+                        except (httpx.HTTPError, RuntimeError) as e:  # as in _heartbeat
+                            if self._closed.is_set():
+                                return  # too late to answer it: the next worker gets it
                             log.warning("delivery receipt for %s failed: %s", ev.event_id, e)
                         yield ev
-            except (httpx.HTTPError, httpx.StreamError):
+            except (httpx.HTTPError, RuntimeError) as e:  # as in _heartbeat
                 if self._closed.is_set():
                     return
+                if not isinstance(e, httpx.StreamError) and not _is_transient(e):
+                    raise
             finally:
                 self._stream = None
-            attempts += 1
-            self._closed.wait(min(30.0, 0.5 * 2 ** (attempts - 1)))
+            # One that only opens and closes must keep backing off.
+            steady = opened is not None and time.monotonic() - opened >= _STREAM_STEADY_S
+            attempts = 1 if steady else attempts + 1
+            self._closed.wait(_backoff(attempts))
 
     # -- outbound: the transcript and the worker's state ---------------------
     def send(self, *payloads: dict, ephemeral: bool = False) -> dict:

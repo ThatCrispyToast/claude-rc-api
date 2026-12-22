@@ -1,8 +1,10 @@
 # Claude Remote Control API — Reverse-Engineered Reference
 
 > **Unofficial.** Reconstructed from the Claude Code CLI (a Bun single-file
-> executable; last mined at 2.1.322 for the controller side, 2.1.327 for the
-> worker side) and the API docs it embeds. These are private
+> executable) and the API docs it embeds. Its source was last read at 2.1.337
+> for the controller side and 2.1.332 for the worker side. Releases from
+> 2.1.339 on carry bytecode and no source, so what is said of them comes from
+> the strings they hold and from watching a live 2.1.355 worker. These are private
 > endpoints used by `claude.ai/code` and the Claude mobile apps. They are not a
 > supported public interface and can change without notice. The list/read paths
 > here were exercised against the live API; write/steer paths are documented from
@@ -118,7 +120,7 @@ path), so a missing UUID is not fatal.
 ```
 Authorization:              Bearer <accessToken>
 Content-Type:               application/json
-anthropic-version:          2023-06-01                 # the ONLY version string ever sent
+anthropic-version:          2023-06-01                 # all these private paths need
 anthropic-client-platform:  web_claude_ai              # LOAD-BEARING on event ingest — see §2.3
 x-organization-uuid:        <organizationUuid>         # optional on /v1/code/*
 anthropic-beta:             ccr-byoc-2025-07-29         # only on the CLI's /v1/sessions compat path; /v1/code/* needs none
@@ -165,7 +167,12 @@ them as peer messages. It answered ordinary text and handled `/context` as a
 model turn. The platform header used since 0.2.1 had helped older workers.
 An accepted POST only confirms delivery. Use the session on claude.ai/code
 or in the Claude app to send as a person and run supported slash commands.
-
+A 2.1.355 worker still treats them so (2026-12-22): it answers, and reads
+attached files, but the controls over waiting messages pass them by.
+`cancel_async_message` answers `{cancelled: false}` and the message is read all
+the same, `update_queued_message` answers `unsupported`, an `interrupt` with
+`cancel_queued` leaves them waiting, and the turn's `result` carries no
+`user_message_uuid`.
 
 ---
 
@@ -174,8 +181,8 @@ or in the Claude app to send as a person and run supported slash commands.
 Base: `https://api.anthropic.com`. All calls use the Mode-A headers from §2.1.
 `{id}` is a `cse_…` session id. Everything marked *verified* was exercised live
 against Claude Code **2.1.301** workers on 2026-10-16; the rest is read from the
-binary. Rechecked against **2.1.322** on 2026-11-10: the worker's dispatch table
-(§3.2) is unchanged, and what is new is dated where it appears.
+binary. Rechecked against **2.1.322** on 2026-11-10 and **2.1.355** on
+2026-12-22; what is new is dated, or gives its version, where it appears.
 
 ### 3.1 Sessions
 
@@ -237,7 +244,7 @@ carries `retry-after`.
   "worker_status": "running",         // idle | running | requires_action
   "connection_status": "connected",   // connected | connecting | disconnected
   "environment_kind": "bridge",       // Remote Control = "bridge"
-  "config": { "model": "claude-opus-5-5", "origin": "claude_code_cli", "mcp_connector_ids": [], … },
+  "config": { "model": "claude-opus-5-6", "origin": "claude_code_cli", "mcp_connector_ids": [], … },
   "created_at": "2026-10-16T15:25:49.307782Z",
   "last_event_at": "2026-10-16T15:53:22.309103Z",
   "updated_at": "2026-10-16T15:53:22.309103Z",
@@ -247,7 +254,7 @@ carries `retry-after`.
   "unread": true,
   "external_metadata": {
     "container_cc_version": "2.1.301",          // the worker's Claude Code version
-    "model": "claude-opus-5-5",
+    "model": "claude-opus-5-6",
     "effort_level": "max",                      // the worker's CURRENT effort
     "context_usage": { "used_tokens": 44935, "max_tokens": 1000000, "after_boundary": "<uuid>" },
     "post_turn_summary": {                      // a server-side one-liner per turn
@@ -268,13 +275,18 @@ carries `retry-after`.
 The single-session `GET` adds `security_tier` (`standard` | `elevated`),
 `session_url` (its claude.ai page), `metadata`, `requires_action_details_list`
 and `client_presence`: who is watching, as
-`[{client_id, last_pulse_at, platform}]` (verified 2026-11-10).
+`[{client_id, last_pulse_at, platform}]` (verified 2026-11-10). Since then the
+object has also gained `status_line` (a string), `unavailable_actions` (what the
+apps should not offer, e.g. `CONVERSATION_USER_ACTION_STAR_CONVERSATION`),
+`foreground_active` and `config.effort_level` (seen 2026-12-22).
 
 `requires_action` on `worker_status` means the agent is blocked on you (a
 permission prompt or dialog); details live in `external_metadata.pending_action`.
-The session has **no permission-mode field** — read it from the `system/init` /
-`system/status` events (§3.3). Prefer `effort_level` over `flag_settings` (the
-latter keeps values the worker refused).
+Read the permission mode from the `system/init` / `system/status` events (§3.3):
+`external_metadata.permission_mode` is only there once a controller has sent
+`set_permission_mode`, as the server's record of that (seen 2026-12-22). Prefer
+`effort_level` over `flag_settings` for the same reason (it keeps values the
+worker refused, a `fastMode` included).
 
 **`POST …/client/presence`** — body `{client_id, connected_at}` (ISO-8601) to
 announce, or `{client_id, clear:true}` to leave. The web client pulses this, and
@@ -321,9 +333,15 @@ There is also a separate outbound channel `POST …/{id}/teleport-events`
     "content": [ { "type": "text", "text": "run the tests" } ] } }
 ```
 `content` accepts the full Messages-API block union: `text`,
-`image` (`{source:{type:"base64",media_type,data}}`), `tool_result`, plus file
-attachments. A message sent while a turn runs waits in the worker's queue, and
-is usually folded into that turn rather than starting the next (§3.3, `result`).
+`image` (`{source:{type:"base64",media_type,data}}`), `tool_result`. A message
+sent while a turn runs waits in the worker's queue, and is usually folded into
+that turn rather than starting the next (§3.3, `result`).
+
+**Attach files** by reference, as claude.ai does: store each with
+`POST /api/oauth/file_upload` (§5.2, `upload_file()`) and list them beside
+`message` as `file_attachments: [{file_uuid, file_name, is_image, mime_type}]`.
+The worker downloads them and gives them to Claude with the message: a text file
+and a PNG were both read (verified 2026-12-22; `send_message(attachments=)`).
 
 **Steer and query via `control_request`** — payload
 `{type:"control_request", request_id, request:{subtype, ...}}`. The POST only
@@ -332,40 +350,64 @@ queues it: the worker's verdict arrives later as a `control_response`
 in the event log, with `source: "worker"`. An error may name its kind in
 `error_code` (`workspace_diff_pending`, `invalid_mode`, `internal_error` …),
 which `ControlRejected.error_code` carries. **The remote-control (REPL)
-worker's dispatch table** (2.1.301, the same subtypes in 2.1.322; each verified
-live unless noted):
+worker's dispatch table** (each verified live unless noted):
 
 | `request.subtype` | fields | verdict `response` / notes |
 |---|---|---|
 | `initialize` | `supportedDialogKinds?` | `{claude_code_version, current_model, current_permission_mode, commands, agents, models, pid, inbound_read_receipts, …}`, with `pending_permission_requests` / `pending_user_dialog_requests` beside it. claude.ai sends it on every attach (often twice) and the worker answers each with a fresh `system/init`. |
-| `interrupt` | — | stops the running turn (jumps the queue) |
+| `interrupt` | `cancel_queued?`, `spare_background_tasks?` | stops the running turn (jumps the queue). claude.ai has been seen to send `cancel_queued: true`, to drop the waiting messages too (not this library's: §2.3). From the binary: `spare_background_tasks` leaves background agents running |
 | `set_model` | `model` (`null`/`"default"` = default) | may post `system/informational` notices, and a success may carry `{model}` (2.1.322); `only_if_model_is_current` is refused over RC |
-| `set_permission_mode` | `mode` (`default` \| `plan` \| `acceptEdits` \| `bypassPermissions`) | |
-| `apply_flag_settings` | `settings: {effortLevel?, ultracode?}` — nothing else over RC | `effortLevel` ∈ `low` `medium` `high` `xhigh` `max`, `null` = auto; anything else → `"unrecognized effortLevel"`. **Session-scoped**: re-emits `system/init` with the new `effort`, persists nothing. This is how the CLI's `/effort` reaches a worker — there is no `set_effort` subtype. ⚠️ Refused by RC workers through at least 2.1.212 (`"REPL bridge does not handle…"`); `RemoteControlClient.set_effort()` falls back to the `/effort` slash command there. |
+| `set_permission_mode` | `mode` (`default` \| `auto` \| `plan` \| `acceptEdits` \| `bypassPermissions`) | |
+| `apply_flag_settings` | `settings: {effortLevel?, ultracode?}`, or `{fastMode}` alone — nothing else over RC | `effortLevel` ∈ `low` `medium` `high` `xhigh` `max`, `null` = auto; anything else → `"unrecognized effortLevel"`. **Session-scoped**: re-emits `system/init` with the new `effort`, persists nothing. This is how the CLI's `/effort` reaches a worker — there is no `set_effort` subtype. ⚠️ Refused by RC workers through at least 2.1.212 (`"REPL bridge does not handle…"`); `RemoteControlClient.set_effort()` falls back to the `/effort` slash command there. **`fastMode`** (boolean; 2.1.340 and later, capability `remote_control_fast_mode_v1`) is claude.ai's Fast mode switch, `set_fast_mode()`. It is refused beside another key, and with the reason when it can't be had (`"this session's model has no fast mode"`); `system/init` reports `fast_mode_state` (`on` \| `off` \| `cooldown`) and `fast_mode_disabled_reason`. |
 | `set_max_thinking_tokens` | `max_thinking_tokens` (int \| null), `thinking_display?` | unverified |
 | `side_question` | `question`, `history?: [{question, response, fallback_notice?}]` | `{response: string \| null, synthetic: bool}` — claude.ai's "btw": answered from the conversation without interrupting the turn or entering the transcript (one model call; ~2–3 s on Haiku). `null` = nothing to answer from (empty conversation); `synthetic: true` carries a canned "(No answer available…)". Progress posts as `system/control_request_progress`; 11-minute deadline; `control_cancel_request` ends it with error `"Side question cancelled"`. |
-| `cancel_async_message` | `message_uuid` | `{cancelled: bool}` — withdraws a controller's queued user message (its payload `uuid`); `false` once a turn picked it up |
+| `cancel_async_message` | `message_uuid` | `{cancelled: bool, message_uuid?}` — withdraws a controller's queued user message (its payload `uuid`); `false` once a turn picked it up, and for this library's (§2.3) |
+| `update_queued_message` | `message_uuid`, and `priority: now \| next \| later` or `before_message_uuid` | `{outcome: applied \| already \| too_late \| unsupported}` — moves a waiting message, `now` being claude.ai's Send now (2.1.346 and later, capability `update_queued_message_v1`). Only `unsupported` was seen from here (§2.3) |
 | `stop_task` | `task_id` | `{}` — the task posts `task_updated` (`killed`) → `task_notification` (`stopped`); unknown ids are acked too |
 | `background_tasks` | `tool_use_id?` | backgrounds the running foreground shell task (`{backgrounded}`), or all of them — unverified |
+| `get_task_output` | `task_id`, `liveReply: true` | `{output, total_bytes, truncated, task_id}` — the end of what a shell or Monitor task has printed, 8 KiB at most, while it runs or after (its last line is then `[exited with code 0]`). An id it doesn't know reads as empty. Over RC it only answers live (below; without `liveReply`, error_code `unavailable_on_connection`), from 2.1.341, capability `get_task_output_live_reply_v1`. From the binary: given an *agent's* task id (`agent_messages_v1`), live replies carry that agent's messages instead, paged by `after` / `before` and kept coming with `follow` |
 | `get_context_usage` | `detail?: summary \| full` | `{totalTokens, maxTokens, percentage, model, autoCompactThreshold, isAutoCompactEnabled, categories:[{name, tokens, kind}], gridRows, messageBreakdown, …}` |
 | `get_usage` | `skip_behaviors?` | `{subscription_type, rate_limits:{limits:[{kind: session \| weekly_all \| weekly_scoped, percent, resets_at, severity, scope}], five_hour, seven_day, …}, session:{total_cost_usd, total_lines_added, …}}` |
 | `get_workspace_diff` | — | `{diff: {stats:{filesCount, linesAdded, linesRemoved}, perFileStats:[{path, added, removed, isBinary, isUntracked, status: modified \| added \| deleted}], hunks:[{path, hunks:[{oldStart, oldLines, newStart, newLines, lines}]}], omitted:{exact, files}, restricted, skippedLarge, rootId, source:{kind: "working-tree"}} \| null}` — the working tree against its last commit; each of `lines` keeps its `+`, `-` or space. An untracked file is listed (`isUntracked`, `status: added`, counts 0) with no hunks. `null` outside git, where claude.ai also reads `noDiffReason` (`"no-repository"`); an 8 s budget, then error_code `workspace_diff_pending` |
-| `mcp_status` | — | `{mcpServers: [{name, status}]}` |
+| `mcp_status` | `liveReply?` | `{mcpServers: [{name, status}]}` |
 | `rename_session` | `title` | renames the worker's *local* session only — the title controllers list is `PUT /v1/code/sessions/{id}` (§3.1) |
 | `set_color` | `color` | unverified |
-| `file_suggestions` / `read_file` | `query` / `path, max_bytes?, encoding?, anchor?` | `{suggestions:[{path}]}`: a fuzzy search of the working directory; `""` lists its top level and `"dir/"` that directory, folders marked by a trailing `/`. / `{absPath, contents, lossy, truncated?}`, `absPath` echoing the path asked for; a file it won't read is the error `read denied: <path>`. Both verified 2026-11-18 |
+| `file_suggestions` / `read_file` | `query` / `path, max_bytes?, offset?, encoding?, anchor?, liveReply?` | `{suggestions:[{path}]}`: a fuzzy search of the working directory; `""` lists its top level and `"dir/"` that directory, folders marked by a trailing `/`. / `{absPath, contents, lossy, truncated?}`, `absPath` echoing the path asked for; a file it won't read is the error `read denied: <path>`. With an `offset` (bytes) the answer adds `offset, read_bytes, total_bytes, etag` (2.1.355). Both verified 2026-11-18 |
 | `mcp_authenticate`, `mcp_oauth_callback_url`, `mcp_reconnect`, `mcp_set_servers` | | MCP management; claude.ai's `mcp_set_servers` (server-injected MCP) is refused on RC sessions |
 | `fork_conversation` | | `{forked: false, reason: "requires_remote_control_server"}` on a plain RC worker |
 
-Anything else gets `"REPL bridge does not handle control_request subtype: …"`
-with error_code `unsupported_request` (`list_directory` and `get_settings`,
-which claude.ai's code also knows, among them):
-claude.ai's `rewind_conversation` (`target_message_uuid`,
-`last_seen_user_message_uuid`) is one, seen refused by a 2.1.318 worker.
+Other subtypes Claude Code knows get `"REPL bridge does not handle
+control_request subtype: …"` with error_code `unsupported_request`
+(`list_directory`, `get_settings`, `list_permission_rules` and
+`start_shell_task` among them): claude.ai's `rewind_conversation`
+(`target_message_uuid`, `last_seen_user_message_uuid`) is one, seen refused by a
+2.1.318 worker. A subtype nobody knows gets no answer at all (2.1.355), so it
+ends in `ControlTimeout`, and `send_task_message`, behind the apps' message box
+for a running subagent, was refused by the server itself: 400, reason
+`task_message_not_accepted` (2026-12-22).
 claude.ai also sends `end_session` with `reason: "archived"`; the logs hold no
 verdict for it.
 A process that is shutting down refuses everything but the read-only queries.
 To withdraw an in-flight request, send `{type:"control_cancel_request", request_id}`.
+
+**Live answers** (verified 2026-12-22). A request with `liveReply: true` is
+answered on the event stream alone, as an `ephemeral_event` holding a
+`control_response` marked `live_only: true`. It has no sequence number, is in no
+history, and goes to whoever is attached at that moment, so attach first and
+then send. A `control_only=1` stream leaves it out. Refusals are still stored.
+`request_control(live=True)` does all that. `get_task_output`, `mcp_status` and
+`read_file` take the field; `get_workspace_diff` refuses it from a terminal
+session, and the rest ignore it.
+
+**Capabilities.** `system/init` lists what a worker can do beyond the basics
+(`Event.capabilities`). A 2.1.355 terminal session's: `agent_messages_v1`,
+`app_worded_deny_v1`, `ask_user_question_unanswered_v1`, `autofix_pr_menu_v1`,
+`get_task_output_live_reply_v1`, `inline_paste_blocks_tagged_v1`,
+`notification_turn_card_v1`, `queued_notifications`, `quick_reply_v1`,
+`read_file_live_reply_v1`, `remote_control_fast_mode_v1`,
+`send_to_project_menu_v1`, `shows_messages_to_auto_mode_on_computer`,
+`side_question_hooks_v1`, `third_party_notification_caution`,
+`ultrareview_menu_v1`, `update_queued_message_v1`.
 
 **Answering the worker's prompts.** A worker blocks its turn with a
 `control_request` of its own (`source: "worker"`): `can_use_tool` (a tool
@@ -379,9 +421,12 @@ or `{"behavior": "deny", "message": "…"}`. `updatedInput` is optional in the
 2.1.301 schema (older workers expect it — echo the request's `input`).
 **AskUserQuestion arrives as `can_use_tool`**, not a dialog: answer it with an
 allow whose `updatedInput` is the tool's input plus
-`answers: {<question text>: <label | [labels]>}` (an empty map dismisses it; the
-tool crashes if `questions` is missing). claude.ai's own allow carries
-`toolUseID` and `tool_name` inside that decision, next to `updatedInput`.
+`answers: {<question text>: <label>}` (an empty map dismisses it; the tool
+crashes if `questions` is missing). Several labels are one string, joined with
+`", "`: the tool records that, and claude.ai was only seen to send strings.
+claude.ai's own allow carries `toolUseID` and `tool_name` inside that decision,
+next to `updatedInput`. Workers now also say how to draw a prompt:
+`server_heading` and `server_rows` (`[{at: [<input key>], label, role?, says?}]`).
 
 A prompt ends one of three ways, and a controller should watch for each: any
 controller's answer echoes back as a `control_response` (`source: "client"`);
@@ -390,9 +435,11 @@ the worker withdraws it with a `control_cancel_request` naming the prompt's
 moved on); or the turn's `result` arrives. `Event.settles_prompt` is true for
 the first two.
 
-**Slash commands work as user messages** (confirmed live, 2026-07-17): a `user`
-event whose text is e.g. `/context` is executed by the remote-control worker
-as a **local command** — zero cost, `num_turns: 0`, no API call; the transcript
+**Slash commands as user messages** run only when the server stamps the message
+as a person's (§2.3). From this library they no longer do: a 2.1.355 worker gave
+`/context` to Claude as words, which cost a model turn (verified 2026-12-22).
+A person's runs, as this library's did on 2026-07-17: the worker executes the
+text as a **local command** — zero cost, `num_turns: 0`, no API call; the transcript
 gains the synthetic `<command-name>` user events plus a synthetic assistant echo
 of the command output. Semantics are exactly "typed at that terminal" — so
 `/effort <level>` **persists that machine's default** for the model, unlike the
@@ -411,12 +458,13 @@ of the command output. Semantics are exactly "typed at that terminal" — so
 - Replays every persisted event after `N` (**exclusive**; `0` replays the whole
   backlog), then follows live. Reconnect with **both** `?from_sequence_num=<last>`
   **and** a `Last-Event-ID: <last>` header and de-dupe by `sequence_num`.
-- `&control_only=1` narrows it to the control protocol: `control_request` and
-  `control_response` events only (verified 2026-11-10).
+- `&control_only=1` narrows it to the control protocol: the stored
+  `control_request` and `control_response` events only (verified 2026-11-10),
+  and so no live answers (§3.2).
 - Frame kinds (`event:` line):
   - `client_event` — a persisted event; `id: <sequence_num>`, data = the envelope.
   - `ephemeral_event` — never persisted, no sequence number: `stream_event`
-    deltas and `system/thinking_tokens`.
+    deltas, `system/thinking_tokens` and live answers (§3.2).
   - `session_update` — `{connection_status, …}` changes.
   - `delivery_update` — `{event_id, status, timestamp}` for a controller's event:
     `DELIVERY_STATUS_RECEIVED` → `…_PROCESSING` (it left the queue for a turn)
@@ -429,6 +477,13 @@ of the command output. Semantics are exactly "typed at that terminal" — so
   been silent for 45 s, and so does `stream_events()`. With `keepalives=True`
   it also yields each one as an event of type `keepalive`, which gives a caller
   relaying the stream a regular turn to check its own reader is still there.
+- On a dial that is refused, `stream_events()` renews the login after a 401 and
+  the device token after a 403 `untrusted_device` (§3.4), and waits out a 408, 429
+  or 5xx, unless `retry-after` asks for more than 30 s. Any other status is the
+  answer.
+- ⚠️ Lines end at `\n` alone. The JSON holds characters such as U+2028 and U+0085
+  as they are (verified 2026-12-22), and a reader that splits lines at those too,
+  as httpx's `iter_lines()` and Python's `splitlines()` do, loses the event.
 
 **Poll (history):** `GET /v1/code/sessions/{id}/events?limit=N&sort_order=desc&cursor=C`
 - `sort_order=asc` starts at the session's **first** event, `desc` at its newest
@@ -444,7 +499,7 @@ of the command output. Semantics are exactly "typed at that terminal" — so
 | `system` / `init` | the worker's live settings: `model`, `effort`, `permissionMode`, `claude_code_version`, `fast_mode_state`, `capabilities`, `terminal_slash_commands`, `cwd`, `tools[]`… Re-posted on every model / mode / effort change and every controller `initialize`, so the newest one is current. |
 | `system` / `status` | `permissionMode` + `status` (e.g. `compacting`, or `null`) |
 | `system` / `compact_boundary` | context was compacted |
-| `system` / `task_started`, `task_updated`, `task_notification` | a shell/agent task's lifecycle: `task_id`, `task_type` (`local_bash` …), `description`, `is_backgrounded`, `tool_use_id`; the notification carries `status` (`completed` \| `stopped` …) and `summary` |
+| `system` / `task_started`, `task_updated`, `task_notification` | a shell/agent task's lifecycle: `task_id`, `task_type` (`local_bash` …), `description`, `is_backgrounded`, `tool_use_id`, and for a subagent's `owned_by_subagent`, `parent_task_id`; the notification carries `status` (`completed` \| `stopped` …) and `summary` |
 | `system` / `background_tasks_changed` | `tasks: [{task_id, task_type, description, run_id}]` — the running background set |
 | `system` / `control_request_progress` | a long control (side question) working: `request_id`, `status` |
 | `system` / `informational` | a notice (`content`, `level`) |
@@ -552,7 +607,7 @@ docs omit it — the header alone is sufficient.)
 
 **CreateAgent** — `model`/`system`/`tools`/`mcp_servers`/`skills` live **here**, not on the session:
 ```json
-{ "name": "Coding Assistant", "model": "claude-opus-5-5",
+{ "name": "Coding Assistant", "model": "claude-opus-5-6",
   "system": "optional", "tools": [{"type": "agent_toolset_20260401"}],
   "mcp_servers": [{"type":"url","name":"github","url":"https://.../mcp/"}],
   "skills": [{"type":"anthropic","skill_id":"xlsx"}] }
@@ -577,19 +632,23 @@ Built-in toolset `agent_toolset_20260401` = bash/read/write/edit/glob/grep/web_f
 ### 4.3 Event types (mode B, dotted)
 
 **Outbound:** `user.message`, `user.interrupt` (bare `interrupt` also accepted),
-`user.tool_confirmation` (`tool_use_id`, `result: allow|deny`),
+`user.tool_confirmation` (`tool_use_id`, `result: allow|deny`, `deny_message?`),
 `user.custom_tool_result` (`custom_tool_use_id`, `content`, `is_error`),
-`user.define_outcome`, `system.message` (Opus 4.8 only).
+`user.tool_result` (self-hosted environments, where you run the agent toolset),
+`user.define_outcome`, `system.message` (only some models take it).
 
 **Inbound:** `session.status_running|idle|rescheduled|terminated`, `session.error`,
-`session.deleted`; `agent.message|thinking|tool_use|tool_result|mcp_tool_use|mcp_tool_result|custom_tool_use|thread_context_compacted`;
+`session.updated`, `session.usage`, `session.deleted` (ends the stream);
+`workflow_run.*` where dynamic workflows are on; `agent.message|thinking|tool_use|tool_result|mcp_tool_use|mcp_tool_result|custom_tool_use|thread_context_compacted`;
 `span.model_request_start|end` (end carries `model_usage`), `span.outcome_evaluation_*`;
 multiagent `session.thread_created`, `session.thread_status_*`, `agent.thread_message_sent|received`;
 stream-only live previews `event_start`/`event_delta` (delta type `content_delta`).
 Sent events are **echoed** on the stream (first `processed_at:null`, then timestamped).
 
 - `session.status_idle` carries `stop_reason` — `type:"requires_action"` means it's
-  blocked on you (respond); otherwise the turn is done.
+  blocked on you (respond to each of its `event_ids`), `budget_reached` that it
+  waits for a larger budget; otherwise the turn is done. A call to confirm is one
+  whose event has `evaluated_permission: "ask"`.
 - **No SSE replay.** On reconnect, open the stream then fetch history
   (`GET …/events`) and de-dupe by event `id` (prefixed `sevt_`).
 
@@ -609,8 +668,11 @@ Sent events are **echoed** on the stream (first `processed_at:null`, then timest
 `next_page` (null at end). Only `GET /v1/sessions` also returns `prev_page`
 (backward pagination). Files/Batches use `after_id`/`before_id` + `has_more` instead.
 
-**Rate limits** (per org): create ops 300 rpm, other ops 600 rpm, environments 60 rpm
-/ 5 concurrent. `429` includes `retry-after`.
+**Rate limits** (per org): create ops 300 rpm, reads 1,200 rpm. `429` includes
+`retry-after`.
+
+**API version.** The public docs now use `anthropic-version: 2026-10-21`.
+`ManagedAgentsClient` stays on `2023-06-01`, whose behaviour Anthropic keeps.
 
 ---
 
@@ -937,7 +999,7 @@ from claude_rc import RemoteControlClient
 rc = RemoteControlClient()                       # reads ~/.claude credentials
 sid = rc.sessions()[0]["id"]                     # a live `claude remote-control` session
 
-# ask + wait for the answer (sends, then streams from the pre-send cursor, stops on `result`)
+# ask + wait for the answer (sends, then streams from the message on, stops on `result`)
 for ev in rc.send_and_collect(sid, "summarize the diff", print_stream=True):
     pass
 
@@ -947,9 +1009,10 @@ for ev in rc.stream_events(sid):
         print(ev.text())
 ```
 
-**Ordering rule:** pin the resume point *before* you send. Mode A is server-side
-resumable, so connecting late with `from_sequence_num=<pre-send>` replays the gap
-as one buffered batch rather than losing it (this is exactly what
-`send_and_collect` does). Mode B has **no replay** (§4.3) — open the stream first
+**Ordering rule:** resume from your own message. Mode A is server-side
+resumable, so connecting after the send with `from_sequence_num` one below the
+`sequence_num` its ack gives replays the gap as one buffered batch rather than
+losing it (this is exactly what `send_and_collect` does). A point read *before*
+the send can still have a running turn's `result` after it. Mode B has **no replay** (§4.3) — open the stream first
 and reconcile against `GET …/events`, de-duping by event `id`. In both modes user
 events queue server-side and process in order; `interrupt` jumps the queue.

@@ -66,9 +66,10 @@ from .events import (
     worker_shutting_down,
     user_message,
     interrupt,
+    tool_confirmation,
     custom_tool_result,
 )
-from .sse import SSEFrame, parse_sse
+from .sse import SSEFrame, iter_sse_lines, parse_sse
 from .webui import serve as serve_webui
 from .worker import RemoteControlWorker, WorkerEvicted
 
@@ -115,8 +116,10 @@ __all__ = [
     "worker_shutting_down",
     "user_message",
     "interrupt",
+    "tool_confirmation",
     "custom_tool_result",
     "SSEFrame",
+    "iter_sse_lines",
     "parse_sse",
     "serve_webui",
     "CCR_BETA",

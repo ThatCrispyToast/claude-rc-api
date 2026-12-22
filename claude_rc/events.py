@@ -22,7 +22,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 # The Claude Code version whose worker protocol the ``worker_*`` builders speak.
 # A worker reports it as its ``claude_code_version``, which controllers read to
@@ -78,6 +78,7 @@ class Send:
     USER_INTERRUPT = "user.interrupt"
     USER_TOOL_CONFIRMATION = "user.tool_confirmation"
     USER_CUSTOM_TOOL_RESULT = "user.custom_tool_result"
+    USER_TOOL_RESULT = "user.tool_result"  # self-hosted environments: you run the agent toolset
     USER_DEFINE_OUTCOME = "user.define_outcome"
     SYSTEM_MESSAGE = "system.message"
 
@@ -92,7 +93,11 @@ class Recv:
     AGENT_CUSTOM_TOOL_USE = "agent.custom_tool_use"
     SESSION_STATUS_RUNNING = "session.status_running"
     SESSION_STATUS_IDLE = "session.status_idle"
+    SESSION_STATUS_RESCHEDULED = "session.status_rescheduled"
     SESSION_STATUS_TERMINATED = "session.status_terminated"
+    SESSION_DELETED = "session.deleted"
+    SESSION_UPDATED = "session.updated"
+    SESSION_USAGE = "session.usage"
     SESSION_ERROR = "session.error"
     SPAN_MODEL_REQUEST_START = "span.model_request_start"
     SPAN_MODEL_REQUEST_END = "span.model_request_end"
@@ -103,7 +108,7 @@ class Recv:
 # Turn-completion markers.
 RC_TURN_END = {RC.RESULT}
 MA_IDLE = {Recv.SESSION_STATUS_IDLE}
-MA_TERMINAL = {Recv.SESSION_STATUS_TERMINATED}
+MA_TERMINAL = {Recv.SESSION_STATUS_TERMINATED, Recv.SESSION_DELETED}
 
 # control_request subtypes a WORKER sends to block its turn until a controller
 # answers. (`side_question` was once listed here: it runs the other way, a
@@ -116,6 +121,7 @@ _WORKER_STATE_KEYS = {
     "effort": "effort",
     "permissionMode": "permission_mode",
     "claude_code_version": "claude_code_version",
+    "fast_mode_state": "fast_mode",
 }
 
 
@@ -226,10 +232,11 @@ class Event:
     @property
     def worker_state(self) -> dict[str, Any]:
         """The worker settings a ``system/init`` or ``system/status`` event reports,
-        as ``{model, effort, permission_mode, claude_code_version}`` (only the keys
-        it carries; ``{}`` for any other event). Workers re-emit ``init`` whenever
-        the model, permission mode or effort changes and on every controller
-        attach, so the newest one is the live state."""
+        as ``{model, effort, permission_mode, claude_code_version, fast_mode}``
+        (only the keys it carries; ``{}`` for any other event). ``fast_mode`` is
+        ``on``, ``off`` or ``cooldown``. Workers re-emit ``init`` whenever one of
+        these changes and on every controller attach, so the newest one is the
+        live state."""
         if self.type != RC.SYSTEM or self.subtype not in (RCSystem.INIT, RCSystem.STATUS):
             return {}
         return {
@@ -237,6 +244,16 @@ class Event:
             for key, name in _WORKER_STATE_KEYS.items()
             if self.payload.get(key) is not None
         }
+
+    @property
+    def capabilities(self) -> list[str]:
+        """What the worker says it can do beyond the basics, from its
+        ``system/init`` event (``[]`` for any other): names such as
+        ``get_task_output_live_reply_v1`` or ``remote_control_fast_mode_v1``.
+        Claude Code adds to them from version to version."""
+        if self.type != RC.SYSTEM or self.subtype != RCSystem.INIT:
+            return []
+        return [c for c in self.payload.get("capabilities") or [] if isinstance(c, str)]
 
     # -- turn/idle detection (RC + MA) ------------------------------------
     @property
@@ -280,13 +297,21 @@ class Event:
 
 # --- Outbound builders: Remote Control (CLI stream-json) -------------------
 def cli_user_message(
-    text: str, *, parent_tool_use_id: str | None = None, message_uuid: str | None = None
+    text: str,
+    *,
+    parent_tool_use_id: str | None = None,
+    message_uuid: str | None = None,
+    attachments: Iterable[dict] | None = None,
 ) -> dict:
     """A Remote Control user message (Claude Code stream-json format).
 
     ``message_uuid`` pins the event's ``uuid`` (otherwise ``send_events`` mints
     one) — keep it to withdraw the message while it is still queued
     (:meth:`~claude_rc.client.RemoteControlClient.cancel_queued_message`).
+
+    ``attachments`` are stored files, each the answer of
+    :meth:`~claude_rc.client.RemoteControlClient.upload_file`. They ride by
+    reference, as claude.ai's do, and the worker downloads them.
     """
     msg: dict[str, Any] = {
         "type": "user",
@@ -295,6 +320,17 @@ def cli_user_message(
     }
     if message_uuid:
         msg["uuid"] = message_uuid
+    files = [
+        {
+            "file_uuid": f["file_uuid"],
+            "file_name": f.get("file_name") or f["file_uuid"],
+            "is_image": f.get("file_kind") == "image",
+            "mime_type": f.get("media_type") or "application/octet-stream",
+        }
+        for f in attachments or ()
+    ]
+    if files:
+        msg["file_attachments"] = files
     return msg
 
 
@@ -361,11 +397,13 @@ def cli_question_response(
     is the tool's own input plus ``answers``.
 
     ``answers`` maps each question's TEXT to the chosen label (a list for a
-    multi-select question). An empty map is the graceful dismiss ("The user did
-    not answer the questions"). ``tool_input`` must keep the original
-    ``questions`` — the tool crashes without them.
+    multi-select question, sent as the one comma-separated string the tool
+    records). An empty map is the graceful dismiss ("The user did not answer the
+    questions"). ``tool_input`` must keep the original ``questions`` — the tool
+    crashes without them.
     """
-    updated = {**tool_input, "answers": dict(answers)}
+    said = {q: ", ".join(a) if isinstance(a, (list, tuple)) else a for q, a in answers.items()}
+    updated = {**tool_input, "answers": said}
     return cli_permission_response(request_id, allow=True, tool_input=updated, tool_use_id=tool_use_id)
 
 
@@ -651,6 +689,18 @@ def user_message(text: str) -> dict:
 def interrupt() -> dict:
     """A Managed Agents interrupt event."""
     return {"type": Send.USER_INTERRUPT}
+
+
+def tool_confirmation(tool_use_id: str, allow: bool, *, message: str | None = None) -> dict:
+    """A Managed Agents ``user.tool_confirmation``: the answer to a tool call
+    whose ``evaluated_permission`` is ``ask``. ``tool_use_id`` is that event's
+    ``id``, and ``message`` tells the agent why it was denied."""
+    event = {
+        "type": Send.USER_TOOL_CONFIRMATION, "tool_use_id": tool_use_id, "result": "allow" if allow else "deny",
+    }
+    if message and not allow:
+        event["deny_message"] = message
+    return event
 
 
 def custom_tool_result(custom_tool_use_id: str, text: str, is_error: bool = False) -> dict:

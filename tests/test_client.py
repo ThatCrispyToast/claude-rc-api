@@ -1,16 +1,18 @@
 """Offline tests for the reverse-engineered client (no network)."""
 import json
+import threading
 from pathlib import Path
 
 import pytest
 
-from claude_rc.sse import parse_sse
+from claude_rc.sse import iter_sse_lines, parse_sse
 from claude_rc.events import (
     Event,
     cli_user_message,
     cli_control_request,
     user_message,
 )
+from claude_rc.client import _Renewal
 from claude_rc.credentials import OAuthCredentials, load_credentials, CredentialsError
 
 
@@ -33,6 +35,34 @@ def test_sse_multiline_data_and_heartbeat():
     assert frames[0].event is None
     # asked for, the comment comes through as an empty frame
     assert [f.is_heartbeat for f in parse_sse(lines, heartbeats=True)] == [False, True]
+
+
+def test_sse_lines_end_at_a_newline_only():
+    """The API sends U+2028 and U+0085 as they are inside an event's JSON, where
+    `str.splitlines` (and httpx's `iter_lines`) would end the line."""
+    data = json.dumps({"text": "a\u2028b\u0085c\x1dd"}, ensure_ascii=False)
+    stream = f"id: 1\r\ndata: {data}\r\n\r\nid: 2\ndata: {{}}\n\n"
+    for size in (1, 7, len(stream)):  # however it is cut up on the way
+        chunks = [stream[i:i + size] for i in range(0, len(stream), size)]
+        frames = list(parse_sse(iter_sse_lines(chunks)))
+        assert [f.id for f in frames] == ["1", "2"]
+        assert json.loads(frames[0].data) == {"text": "a\u2028b\u0085c\x1dd"}
+
+
+def test_sse_line_of_many_chunks_is_joined_once():
+    """A picture in an event is one line of megabytes: adding each chunk to what
+    came before would copy it all every time (seconds, not milliseconds)."""
+    import time
+
+    chunks = ["data: ", *["x" * 4096] * 4096, "\n", "\n"]  # 16 MB
+    began = time.process_time()
+    (frame,) = parse_sse(iter_sse_lines(chunks))
+    assert len(frame.data) == 4096 * 4096
+    assert time.process_time() - began < 1
+
+
+def test_sse_drops_a_frame_the_end_cut_short():
+    assert [f.id for f in parse_sse(["id: 1", "data: {}", "", "id: 2", 'data: {"a'])] == ["1"]
 
 
 def test_sse_strips_single_leading_space():
@@ -1025,6 +1055,7 @@ def _bare_rc_with(creds, http):
     rc._org_uuid = None
     rc._http = http
     rc._refresher = http
+    rc._renewal = _Renewal()
     return rc
 
 
@@ -1646,3 +1677,505 @@ def test_cli_reports_an_api_error(monkeypatch, capsys):
     monkeypatch.setattr(cli, "RemoteControlClient", FakeRC)
     assert cli.main(["get", "cse_missing"]) == 1
     assert "api error: HTTP 404" in capsys.readouterr().out
+
+
+# --- one login, many threads ----------------------------------------------------
+def test_threads_that_find_the_token_expired_refresh_it_once(tmp_path: Path, monkeypatch):
+    """A refresh token is single-use: the threads that lose the race take the
+    winner's tokens instead of spending it again."""
+    creds = _oauth_creds(expires_at_ms=1)  # no store to read the winner's tokens back from
+    rc = _bare_rc_with(creds, None)
+    rc._auto_refresh = True
+    spent, entered = [], threading.Event()
+
+    def refresh(c, **kw):
+        spent.append(c.refresh_token)
+        entered.wait(0.2)  # hold the others at the door
+        return _oauth_creds(access_token="new", refresh_token="new-refresh")
+
+    monkeypatch.setattr("claude_rc.client.refresh_credentials", refresh)
+    got = []
+    threads = [threading.Thread(target=lambda: got.append(rc._token())) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert got == ["new"] * 4 and spent == ["ref"]
+
+
+def test_threads_that_waited_on_a_failed_refresh_share_the_failure(monkeypatch):
+    """Each trying in turn would leave the last one waiting out every timeout."""
+    import httpx
+
+    rc = _bare_rc_with(_oauth_creds(expires_at_ms=1), None)
+    rc._auto_refresh = True
+    tries, waiting = [], threading.Event()
+
+    def refresh(c, **kw):
+        tries.append(1)
+        waiting.wait(0.2)
+        raise httpx.ConnectTimeout("no answer")
+
+    monkeypatch.setattr("claude_rc.client.refresh_credentials", refresh)
+    failed = []
+
+    def call():
+        try:
+            rc._token()
+        except httpx.ConnectTimeout as e:
+            failed.append(e)
+
+    threads = [threading.Thread(target=call) for _ in range(5)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(5)
+    assert len(failed) == 5 and len(tries) == 1
+    # Each has its own: one object would pile up the threads' frames, and what they hold.
+    assert len({id(e) for e in failed}) == 5 and rc._renewal._error.__traceback__ is None
+    assert {str(e) for e in failed} == {"no answer"}
+    with pytest.raises(httpx.ConnectTimeout):
+        rc._token()  # a call that comes later has a try of its own
+    assert len(tries) == 2
+
+
+def test_stream_outlasts_a_token_endpoint_that_is_down(monkeypatch):
+    import httpx
+
+    rc = _stream_rc(lambda req: httpx.Response(200, text=_sse(_client_event(1, {"type": "assistant"}))), monkeypatch)
+    rc._auto_refresh, rc._creds = True, _oauth_creds(expires_at_ms=1)
+    rc._refresher = httpx.Client(transport=httpx.MockTransport(lambda req: refusals.pop(0)))
+    refusals = [httpx.Response(503), httpx.Response(429),
+                httpx.Response(200, json={"access_token": "new", "refresh_token": "r2", "expires_in": 3600})]
+    stream = rc.stream_events("cse_x")
+    assert next(stream).sequence_num == 1 and rc._creds.access_token == "new"
+    stream.close()
+
+    rc._creds = _oauth_creds(expires_at_ms=1)
+    refusals.append(httpx.Response(400, text="invalid_grant"))  # the login is over: no use waiting
+    with pytest.raises(CredentialsError) as exc:
+        next(rc.stream_events("cse_x"))
+    assert not exc.value.transient
+    rc._http.close()
+    rc._refresher.close()
+
+
+def test_a_401_to_a_bare_token_is_the_servers_answer():
+    """A token from the environment can't be refreshed: the refusal is what to report."""
+    rc = _bare_rc_with(_oauth_creds(refresh_token=None, expires_at_ms=None), _FakeHttp([_FakeResp(401, "expired")]))
+    rc._auto_refresh = True
+    assert rc._request("GET", _EVENTS_URL).status_code == 401 and len(rc._http.calls) == 1
+
+
+def test_a_401_to_a_token_another_thread_replaced_spends_nothing(monkeypatch):
+    http = _FakeHttp([_FakeResp(401, "{}"), _FakeResp(200, "{}", {"ok": True})])
+    rc = _bare_rc_with(_oauth_creds(), http)
+    rc._auto_refresh = True
+    real = http.request
+
+    def request(method, url, **kw):
+        resp = real(method, url, **kw)
+        rc._creds = _oauth_creds(access_token="theirs")  # renewed while this call was out
+        return resp
+
+    http.request = request
+    monkeypatch.setattr("claude_rc.client.refresh_credentials", lambda *a, **kw: pytest.fail("spent a good token"))
+    assert rc._request("GET", _EVENTS_URL).status_code == 200
+    assert http.calls[1][2]["Authorization"] == "Bearer theirs"
+
+
+def test_a_device_token_another_thread_enrolled_is_taken(tmp_path: Path, monkeypatch):
+    p, creds = _stored_creds(tmp_path)
+    rc = _bare_rc_with(creds, None)
+    monkeypatch.setattr("claude_rc.client.enroll_trusted_device", lambda *a, **kw: pytest.fail("enrolled twice"))
+    creds.trusted_device_token = "theirs"
+    assert rc._renew_device_token(_REFUSED, {}) is True  # the refused call carried none
+    assert rc._renew_device_token(_REFUSED, {"X-Trusted-Device-Token": "older"}) is True
+
+
+# --- streams that are refused, or that don't last ---------------------------------
+def test_stream_renews_a_stale_login_once(tmp_path: Path, monkeypatch):
+    import httpx
+
+    from claude_rc.client import APIError
+
+    p, creds = _stored_creds(tmp_path)
+    _write_creds(p, "rotated", "rotated-refresh", 9999999999999)  # another process refreshed
+    used = []
+
+    def handler(req):
+        used.append(req.headers["authorization"])
+        if used[-1] == "Bearer tok":
+            return httpx.Response(401, text="expired")
+        return httpx.Response(200, text=_sse(_client_event(1, {"type": "assistant"})))
+
+    rc = _bare_rc_with(creds, httpx.Client(transport=httpx.MockTransport(handler)))
+    rc._auto_refresh = True
+    assert [e.sequence_num for e in rc.stream_events("cse_x", reconnect=False)] == [1]
+    assert used == ["Bearer tok", "Bearer rotated"]
+    rc._http.close()
+
+    # A login the server goes on refusing is an error, not a loop.
+    rc = _bare_rc_with(_oauth_creds(), httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(401))))
+    rc._auto_refresh = True
+    monkeypatch.setattr("claude_rc.client.refresh_credentials", lambda c, **kw: _oauth_creds(access_token="new"))
+    with pytest.raises(APIError) as exc:
+        list(rc.stream_events("cse_x"))
+    assert exc.value.status == 401
+    rc._http.close()
+
+
+def test_stream_waits_out_a_busy_server_but_not_a_refusal(monkeypatch):
+    import httpx
+
+    from claude_rc.client import APIError
+
+    answers = [
+        httpx.Response(200, text=_sse(_client_event(1, {"type": "assistant"}))),
+        httpx.Response(503),
+        httpx.Response(429, headers={"retry-after": "7"}),
+        httpx.Response(429, headers={"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}),
+        httpx.Response(200, text=_sse(_client_event(2, {"type": "assistant"}))),
+        httpx.Response(404, text="gone"),
+    ]
+    rc = _stream_rc(lambda req: answers.pop(0), monkeypatch)
+    waits, got = [], []
+    monkeypatch.setattr("claude_rc.client.time.sleep", waits.append)
+    with pytest.raises(APIError) as exc:
+        for ev in rc.stream_events("cse_x"):
+            got.append(ev.sequence_num)
+    assert got == [1, 2] and exc.value.status == 404
+    assert waits == [0.5, 1.0, 7.0, 4.0, 8.0]  # the server's own wait when it is longer
+    for refusal, reconnect in ((httpx.Response(503), False), (httpx.Response(429, headers={"retry-after": "300"}), True)):
+        answers.append(refusal)
+        with pytest.raises(APIError):  # not asked to wait, or asked to wait longer than a redial should
+            list(rc.stream_events("cse_x", reconnect=reconnect))
+    assert len(waits) == 5
+    rc._http.close()
+
+
+@pytest.mark.parametrize("opens_in, lasts, waited", [
+    (0, 0, [0.5, 1, 2, 4, 8, 16, 30, 30]),  # it only opens and closes
+    (9, 0, [0.5, 1, 2, 4, 8, 16, 30, 30]),  # taking its time to
+    (0, 14, [0.5] * 8),  # something on the way cuts idle connections: it works in between
+])
+def test_stream_backs_off_unless_the_connection_lasted(monkeypatch, opens_in, lasts, waited):
+    import httpx
+
+    waits, clock = [], [0.0]
+
+    class Enough(Exception):
+        pass
+
+    class Quiet(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b":keepalive\n\n"
+            clock[0] += lasts
+            raise httpx.RemoteProtocolError("cut")
+
+    def dial(req):
+        clock[0] += opens_in
+        return httpx.Response(200, stream=Quiet())
+
+    def sleep(s):
+        waits.append(s)
+        if len(waits) == len(waited):
+            raise Enough
+
+    rc = _stream_rc(dial, monkeypatch)
+    monkeypatch.setattr("claude_rc.client.time.sleep", sleep)
+    monkeypatch.setattr("claude_rc.client.time.monotonic", lambda: clock[0])
+    with pytest.raises(Enough):
+        list(rc.stream_events("cse_x"))
+    assert waits == waited
+    rc._http.close()
+
+
+def test_send_and_collect_ignores_the_turn_that_ended_as_it_sent(monkeypatch):
+    """A running turn's `result` that lands just before the message isn't its answer."""
+    import httpx
+
+    def handler(req):
+        if req.method == "POST":
+            return httpx.Response(200, json=_ack(12))  # the running turn ended at 11
+        log = [(11, {"type": "result", "subtype": "success"}), (12, {"type": "user"}),
+               (13, {"type": "assistant"}), (14, {"type": "result", "subtype": "success"})]
+        after = int(req.url.params["from_sequence_num"])
+        return httpx.Response(200, text=_sse(*(_client_event(n, p) for n, p in log if n > after)))
+
+    rc = _stream_rc(handler, monkeypatch)
+    assert [e.sequence_num for e in rc.send_and_collect("cse_x", "go")] == [12, 13, 14]
+    rc._http.close()
+
+
+def test_send_and_collect_finds_its_message_when_the_ack_does_not_say(monkeypatch):
+    import httpx
+
+    log = [(11, {"type": "result", "subtype": "success"})]
+
+    def handler(req):
+        if req.method == "POST":  # the whole turn is over by the time anyone looks
+            mine = json.loads(req.content)["events"][0]["payload"]
+            log.extend([(12, mine), (13, {"type": "result", "subtype": "success"})] if known else [])
+            return httpx.Response(200, json={"results": []})
+        if req.url.path.endswith("/stream"):
+            after = int(req.url.params["from_sequence_num"])
+            return httpx.Response(200, text=_sse(*(_client_event(n, p) for n, p in log if n > after)))
+        return httpx.Response(200, json={"data": [{"sequence_num": str(n), "payload": p} for n, p in reversed(log)]})
+
+    from claude_rc.client import APIError
+
+    known = True
+    rc = _stream_rc(handler, monkeypatch)
+    assert [e.sequence_num for e in rc.send_and_collect("cse_x", "go")] == [12, 13]
+    known = False
+    with pytest.raises(APIError, match="was sent"):  # rather than wait for a turn that may be over
+        rc.send_and_collect("cse_x", "go")
+    rc._http.close()
+
+
+def test_events_with_unusual_line_separators_arrive(monkeypatch):
+    import httpx
+
+    from claude_rc.client import ManagedAgentsClient
+
+    text = "a\u2028b\u0085c"
+    said = json.dumps({"sequence_num": "1", "payload": {"type": "assistant", "message": {"content": text}}}, ensure_ascii=False)
+    rc = _stream_rc(lambda req: httpx.Response(200, text=f"event: client_event\nid: 1\ndata: {said}\n\n"), monkeypatch)
+    assert [e.text() for e in rc.stream_events("cse_x", reconnect=False)] == [text]
+    rc._http.close()
+
+    said = json.dumps({"type": "agent.message", "content": [{"type": "text", "text": text}]}, ensure_ascii=False)
+    ma = ManagedAgentsClient("k")
+    ma._http = httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text=f"data: {said}\n\n")))
+    assert [e.text() for e in ma.stream_events("sesn_x")] == [text]
+    ma.close()
+
+
+# --- answers that are only sent to whoever is watching ----------------------------
+def _live_rc(monkeypatch, answer):
+    """A client whose event stream opens with a keepalive and then carries what
+    ``answer(request)`` makes of the control that was sent; ``order`` records
+    what the server saw, in order."""
+    import httpx
+
+    order = []
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            order.append("attached")
+            yield b":keepalive\n\n"
+            yield answer(next(o for o in order if "request" in o)).encode()
+
+    def handler(req):
+        if req.method == "POST":
+            order.append(json.loads(req.content)["events"][0]["payload"])
+            return httpx.Response(200, json=_ack(31))
+        if req.url.path.endswith("/stream"):
+            order.append(dict(req.url.params))
+            return httpx.Response(200, stream=Stream())
+        return httpx.Response(200, json={"data": [{"sequence_num": "30", "payload": {"type": "result"}}]})
+
+    return _stream_rc(handler, monkeypatch), order
+
+
+def _live_frame(request_id, **response):
+    return _sse(("ephemeral_event", {"source": "worker", "payload": {
+        "type": "control_response", "live_only": True, "response": {"request_id": request_id, **response}}}))
+
+
+def test_task_output_is_read_off_the_stream(monkeypatch):
+    out = {"output": "line 1\n", "total_bytes": 7, "truncated": False, "task_id": "b1"}
+
+    def answer(request):
+        theirs = _live_frame("someone-elses", subtype="success", response={"output": "not this"})
+        return theirs + _live_frame(request["request_id"], subtype="success", response=out)
+
+    rc, order = _live_rc(monkeypatch, answer)
+    assert rc.get_task_output("cse_x", "b1") == out
+    # Attached, in full and from the newest event on, before the request goes out.
+    assert [o if isinstance(o, str) else "request" if "request" in o else o for o in order] == [
+        {"from_sequence_num": "30"}, "attached", "request"]
+    assert order[2]["request"] == {"subtype": "get_task_output", "liveReply": True, "task_id": "b1"}
+    rc._http.close()
+
+
+def test_a_live_request_can_be_refused_or_go_unanswered(monkeypatch):
+    from claude_rc.client import ControlRejected, ControlTimeout
+
+    rc, _ = _live_rc(monkeypatch, lambda request: _sse(_client_event(32, {  # a refusal is stored
+        "type": "control_response", "response": {
+            "request_id": request["request_id"], "subtype": "error", "error": "no", "error_code": "unsupported_request"}})))
+    with pytest.raises(ControlRejected) as exc:
+        rc.request_control("cse_x", "mcp_status", live=True)
+    assert exc.value.error_code == "unsupported_request"
+    rc._http.close()
+
+    import httpx
+
+    def silent(request):
+        raise httpx.ReadTimeout("silent")
+
+    def cut(request):
+        raise httpx.RemoteProtocolError("peer closed connection")
+
+    for answer in (silent, cut, lambda request: ""):  # the stream goes quiet, breaks, or closes
+        rc, order = _live_rc(monkeypatch, answer)
+        with pytest.raises(ControlTimeout) as timed_out:
+            rc.request_control("cse_x", "mcp_status", live=True, timeout=3)
+        assert timed_out.value.request_id == order[2]["request_id"]
+        rc._http.close()
+
+    # A stream that never opened is no missing answer: nothing was asked.
+    def slow(req):
+        if req.url.path.endswith("/stream"):
+            raise httpx.ReadTimeout("slow to open")
+        assert req.method == "GET"
+        return httpx.Response(200, json={"data": []})
+
+    def shut(req):
+        assert req.method == "GET"
+        return httpx.Response(200, **({"text": ""} if req.url.path.endswith("/stream") else {"json": {"data": []}}))
+
+    for handler, error in ((slow, httpx.ReadTimeout), (shut, httpx.RemoteProtocolError)):
+        rc = _stream_rc(handler, monkeypatch)
+        with pytest.raises(error):
+            rc.request_control("cse_x", "mcp_status", live=True, timeout=3)
+        rc._http.close()
+
+
+# --- fast mode, attachments, capabilities -----------------------------------------
+def test_fast_mode_is_sent_alone(monkeypatch):
+    """Workers refuse `fastMode` beside any other setting."""
+    rc = _bare_rc()
+    sent = []
+    monkeypatch.setattr(rc, "send_events", lambda sid, evs: sent.append(list(evs)) or _ack(1))
+    monkeypatch.setattr(rc, "wait_control_response", lambda *a, **kw: {"subtype": "success"})
+    assert rc.set_fast_mode("cse_x", True) is None
+    assert sent[0][0]["request"] == {"subtype": "apply_flag_settings", "settings": {"fastMode": True}}
+
+
+def test_send_message_attaches_stored_files(monkeypatch):
+    rc = _bare_rc()
+    sent = []
+    monkeypatch.setattr(rc, "send_events", lambda sid, evs: sent.append(list(evs)[0]))
+    rc.send_message("cse_x", "look", attachments=[
+        {"file_uuid": "f-1", "file_name": "plot.png", "file_kind": "image", "media_type": "image/png", "size_bytes": 9},
+        {"file_uuid": "f-2", "file_name": "a.txt", "file_kind": "blob", "media_type": "text/plain"},
+    ])
+    rc.send_message("cse_x", "nothing attached", attachments=[])
+    assert sent[0]["file_attachments"] == [
+        {"file_uuid": "f-1", "file_name": "plot.png", "is_image": True, "mime_type": "image/png"},
+        {"file_uuid": "f-2", "file_name": "a.txt", "is_image": False, "mime_type": "text/plain"},
+    ]
+    assert "file_attachments" not in sent[1]
+
+
+def test_a_multi_select_answer_is_one_string():
+    r = cli_question_response("r", {"Which?": ["A", "B"], "One?": "C"}, tool_input={"questions": []})
+    assert r["response"]["response"]["updatedInput"]["answers"] == {"Which?": "A, B", "One?": "C"}
+
+
+def test_init_says_what_the_worker_can_do():
+    init = {"type": "system", "subtype": "init", "capabilities": ["a_v1", 7], "fast_mode_state": "off"}
+    ev = Event.from_wire(_wire(init))
+    assert ev.capabilities == ["a_v1"] and ev.worker_state == {"fast_mode": "off"}
+    assert Event.from_wire(_wire({"type": "system", "subtype": "status", "capabilities": ["a_v1"]})).capabilities == []
+
+
+def test_managed_agents_confirmation_and_deletion():
+    from claude_rc import tool_confirmation
+
+    assert tool_confirmation("sevt_1", True, message="unused") == {
+        "type": "user.tool_confirmation", "tool_use_id": "sevt_1", "result": "allow"}
+    assert tool_confirmation("sevt_1", False, message="no")["deny_message"] == "no"
+    assert Event.from_wire({"type": "session.deleted"}).is_terminal
+
+
+# --- the command line ---------------------------------------------------------------
+class _CliRC:
+    """The client the commands open, answering from ``answers`` (a value, or an
+    exception to raise) and recording each call."""
+
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def __call__(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def __getattr__(self, name):
+        def call(*args, **kw):
+            self.calls.append((name, args, kw))
+            answer = self.answers.get(name)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return call
+
+
+def test_cli_info_goes_on_past_a_query_the_worker_refuses(monkeypatch, capsys):
+    from claude_rc import cli
+    from claude_rc.client import ControlRejected
+
+    monkeypatch.setattr(cli, "_console", None)
+    monkeypatch.setattr(cli, "RemoteControlClient", _CliRC({
+        "get_session": {"title": "t", "connection_status": "connected", "external_metadata": {}},
+        "get_usage": ControlRejected("get_usage is not supported in this context"),
+        "get_workspace_diff": {"stats": {"filesCount": 2, "linesAdded": 3, "linesRemoved": 1}},
+    }))
+    assert cli.main(["info", "cse_x"]) == 0
+    out = capsys.readouterr().out
+    assert "plan    : unavailable (get_usage is not supported" in out and "changes : 2 files +3 -1" in out
+
+
+def test_cli_send_attaches_files_and_output_prints_raw(monkeypatch, capsys, tmp_path: Path):
+    from claude_rc import cli
+
+    monkeypatch.setattr(cli, "_console", None)
+    rc = _CliRC({"upload_file": {"file_uuid": "f-1"}, "send_and_collect": [],
+                 "get_task_output": {"output": "[bold]x[/bold]\n", "total_bytes": 9000, "truncated": True}})
+    monkeypatch.setattr(cli, "RemoteControlClient", rc)
+    (tmp_path / "a.txt").write_bytes(b"hi")
+    assert cli.main(["send", "cse_x", "look", "--file", str(tmp_path / "a.txt")]) == 0
+    assert rc.calls == [("upload_file", ("a.txt", b"hi"), {}),
+                        ("send_and_collect", ("cse_x", "look"), {"attachments": [{"file_uuid": "f-1"}]})]
+    rc.calls.clear()
+    assert cli.main(["send", "cse_x", "look", "--file", str(tmp_path / "missing")]) == 1
+    assert rc.calls == []  # nothing is sent without what it was to carry
+    capsys.readouterr()
+    assert cli.main(["output", "cse_x", "b1"]) == 0
+    printed = capsys.readouterr()
+    assert printed.out == "[bold]x[/bold]\n" and "9000" in printed.err
+
+
+def test_cli_prints_session_text_as_it_is(monkeypatch, capsys):
+    """Ids, models and messages come from the session: no markup, no emoji."""
+    pytest.importorskip("rich")
+    from claude_rc import cli
+
+    started = {"type": "system", "subtype": "task_started", "task_id": "[/x]", "description": "[bold]d[/bold]"}
+    said = {"type": "assistant", "message": {"role": "assistant", "content": "app.py:100: error"}}
+    for payload in (started, {"type": "system", "subtype": "task_notification", "task_id": "b1"}, said,
+                    {"type": "result", "subtype": "[/y]"}, {"type": "system", "subtype": "init", "model": "[/z]"}):
+        cli._render_event(Event.from_wire(_wire(payload)))
+    assert capsys.readouterr().out.splitlines() == [
+        "· task [/x]: [bold]d[/bold]", "· task b1: notification", "claude> app.py:100: error",
+        "— turn complete ([/y])", "· session init (model=[/z])"]
+
+
+def test_cli_reports_a_network_error(monkeypatch, capsys):
+    import httpx
+
+    from claude_rc import cli
+
+    monkeypatch.setattr(cli, "_console", None)
+    for error, said in ((httpx.ConnectError("no route to host"), "no route to host"), (httpx.ReadTimeout(""), "ReadTimeout")):
+        monkeypatch.setattr(cli, "RemoteControlClient", _CliRC({"get_session": error}))
+        assert cli.main(["get", "cse_x"]) == 1
+        assert f"network error: {said}" in capsys.readouterr().out

@@ -88,7 +88,13 @@ def _now_ms() -> int:
 
 
 class CredentialsError(RuntimeError):
-    """Raised when credentials cannot be located, read, or refreshed."""
+    """Raised when credentials cannot be located, read, or refreshed.
+    ``transient`` says the login itself may be fine: the token endpoint was busy
+    or failing, and a later try can work."""
+
+    def __init__(self, message: str, *, transient: bool = False):
+        super().__init__(message)
+        self.transient = transient
 
 
 @dataclass
@@ -366,7 +372,8 @@ def refresh_credentials(
 
     if resp.status_code != 200:
         raise CredentialsError(
-            f"token refresh failed: HTTP {resp.status_code} {resp.text[:200]}"
+            f"token refresh failed: HTTP {resp.status_code} {resp.text[:200]}",
+            transient=resp.status_code == 429 or resp.status_code >= 500,
         )
     body = resp.json()
     lifetime = body.get("refresh_token_expires_in")

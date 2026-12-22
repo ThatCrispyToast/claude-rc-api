@@ -52,7 +52,7 @@ from .events import (
     cli_user_message,
     user_message,
 )
-from .sse import SSEFrame, parse_sse
+from .sse import SSEFrame, iter_sse_lines, parse_sse
 
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 # Beta headers observed in the CLI. The /v1/code/* paths need none; CCR_BETA rides
@@ -70,6 +70,10 @@ PINNED_TAG = "ui:pinned"
 # The streams send a `:keepalive` comment about every 15 s. One silent for this
 # long is dead, whatever the socket says: redial it (the CLI's own limit).
 _STREAM_SILENCE_S = 45.0
+# One that has lasted this long was working: the next redial starts the backoff over.
+_STREAM_STEADY_S = 5.0
+# The longest wait a refusal may ask of a redial before it is the caller's to make.
+_MAX_WAIT_S = 30.0
 
 # Waiting for a control verdict: the history page size each poll scans, and how
 # far the poll interval backs off for slow verdicts (a side question can take
@@ -99,8 +103,47 @@ def _may_try_enrolling() -> bool:
         return True
 
 
-def _backoff_sleep(attempt: int, base: float = 0.5, cap: float = 30.0) -> None:
-    time.sleep(min(cap, base * (2 ** (attempt - 1))))
+def _backoff(attempt: int, cap: float = _MAX_WAIT_S) -> float:
+    """Seconds to wait before retry number ``attempt``: half a second, doubling."""
+    return min(cap, 0.5 * 2 ** min(attempt - 1, 10))
+
+
+class _Renewal:
+    """Something several threads may find due for renewal at once (a login, a
+    worker's seat). One of them renews it, under ``lock``; those that waited take
+    what it got, its failure included, since trying again one after the other
+    would keep the last of them waiting for all the others' timeouts."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self._failures = 0
+        self._error: Exception | None = None
+
+    def run(self, due: Callable[[], bool], renew: Callable[[], None]) -> None:
+        failures = self._failures
+        with self.lock:
+            if not due():
+                return
+            if self._failures != failures:
+                raise self._bare(self._error)
+            try:
+                renew()
+            except Exception as e:
+                self._failures += 1
+                self._error = self._bare(e)
+                raise
+
+    @staticmethod
+    def _bare(error: Exception) -> Exception:
+        """The same error without its traceback, which holds on to every local
+        of the thread it was raised in."""
+        copy = type(error).__new__(type(error), *error.args)
+        copy.__dict__.update(error.__dict__)
+        return copy
+
+
+def _bearer(headers: dict) -> str:
+    return headers["Authorization"].removeprefix("Bearer ")
 
 
 def _ack_sequence(ack: Any) -> Optional[int]:
@@ -144,6 +187,22 @@ class APIError(RuntimeError):
         self.body = body
         self.request_id = request_id
         super().__init__(f"HTTP {status}{f' [{request_id}]' if request_id else ''}: {body[:300]}")
+
+
+def _is_transient(error: Exception) -> bool:
+    """Whether an error is the network's or the server's passing trouble rather
+    than an answer: the same call may well work in a while."""
+    if isinstance(error, APIError):
+        return error.status in (408, 429) or error.status >= 500
+    return isinstance(error, httpx.HTTPError) or getattr(error, "transient", False)
+
+
+def _retry_after(resp: httpx.Response) -> float:
+    """The seconds a refusal asks to be left alone for (0 if it doesn't say)."""
+    try:
+        return max(0.0, float(resp.headers.get("retry-after", 0)))
+    except ValueError:  # an HTTP date: leave it to the backoff
+        return 0.0
 
 
 class ControlRejected(RuntimeError):
@@ -208,6 +267,9 @@ class RemoteControlClient:
         self.client_id = client_id or str(uuid.uuid4())
         self._http = httpx.Client(timeout=httpx.Timeout(timeout, read=timeout))
         self._refresher = httpx.Client(timeout=30.0)
+        # A refresh token is single-use: two threads spending the same one would
+        # cost the loser its call.
+        self._renewal = _Renewal()
 
     # -- context management ------------------------------------------------
     def __enter__(self) -> "RemoteControlClient":
@@ -250,19 +312,43 @@ class RemoteControlClient:
 
     def _token(self) -> str:
         if self._auto_refresh and self._creds.is_expired():
-            # Prefer the disk copy: another process may already have rotated
-            # the tokens, which invalidated our (single-use) refresh token.
-            if not self._reload_credentials() or self._creds.is_expired():
-                try:
-                    self._creds = refresh_credentials(
-                        self._creds, persist=self._persist_refresh, client=self._refresher
-                    )
-                except CredentialsError:
-                    # Our refresh token was already spent (invalid_grant) —
-                    # someone else may have written fresh tokens meanwhile.
-                    if not self._reload_credentials() or self._creds.is_expired():
-                        raise
+            self._renew_login(lambda: self._creds.is_expired())
         return self._creds.access_token
+
+    def _renew_login(self, stale: Callable[[], bool]) -> None:
+        """Get tokens that aren't ``stale``. The store's are preferred: another
+        process may already have rotated them, which invalidated our
+        (single-use) refresh token. Otherwise ours is spent on new ones."""
+
+        def renew() -> None:
+            self._reload_credentials()
+            if not stale():
+                return
+            try:
+                self._creds = refresh_credentials(
+                    self._creds, persist=self._persist_refresh, client=self._refresher
+                )
+            except (CredentialsError, httpx.HTTPError):
+                # Our refresh token was already spent (invalid_grant), say:
+                # someone else may have written fresh tokens meanwhile.
+                self._reload_credentials()
+                if stale():
+                    raise
+
+        self._renewal.run(stale, renew)
+
+    def _renew_token(self, refused: str) -> bool:
+        """Recover from a 401 to the token ``refused``, mirroring the CLI's
+        bridge client: True when there is another one to retry with."""
+        if not self._auto_refresh:
+            return False
+        try:
+            self._renew_login(lambda: self._creds.access_token == refused)
+        except CredentialsError:
+            if self._creds.refresh_token:
+                raise
+            return False  # a bare token: the 401 is all there is to say
+        return True
 
     def _headers(self, extra: dict | None = None) -> dict:
         h = {
@@ -284,9 +370,10 @@ class RemoteControlClient:
         tail = "/".join(str(p).strip("/") for p in parts if p != "")
         return f"{self.base_url}/v1/code/sessions" + (f"/{tail}" if tail else "")
 
-    def _renew_device_token(self, body: str) -> bool:
+    def _renew_device_token(self, body: str, headers: dict) -> bool:
         """Recover from a 403 ``untrusted_device`` the way the CLI does: True
-        when there is a different trusted-device token to retry with.
+        when there is a different trusted-device token to retry with than the
+        one the refused call's ``headers`` carried.
 
         Only a refusal of the token itself qualifies (see
         :func:`_device_token_refused`), and nothing changes while
@@ -301,46 +388,35 @@ class RemoteControlClient:
         lives in the store, so enrolling needs credentials from one and
         ``persist_refresh``.
         """
-        creds = self._creds
-        if not _device_token_refused(body) or not (creds.source_path or creds.source_keychain):
+        if not _device_token_refused(body) or os.environ.get(ENV_TRUSTED_DEVICE_TOKEN):
             return False
-        if os.environ.get(ENV_TRUSTED_DEVICE_TOKEN):
-            return False
-        if self._reload_credentials():
-            return True
-        refused = creds.trusted_device_token
-        try:
-            stored, may_enroll = _stored_device_token(creds)
-        except CredentialsError:
-            return False
-        if stored and stored != refused:
-            creds.trusted_device_token = stored
-        elif may_enroll and self._persist_refresh and _may_try_enrolling():
-            enroll_trusted_device(creds, base_url=self.base_url, client=self._refresher, after_refusal=True)
-        return bool(creds.trusted_device_token) and creds.trusted_device_token != refused
+        refused = headers.get("X-Trusted-Device-Token")
+        with self._renewal.lock:
+            creds = self._creds
+            if not (creds.source_path or creds.source_keychain):
+                return False
+            if self._reload_credentials():
+                return True
+            if (creds.trusted_device_token or None) == refused:  # no other thread has replaced it
+                try:
+                    stored, may_enroll = _stored_device_token(creds)
+                except CredentialsError:
+                    return False
+                if stored and stored != refused:
+                    creds.trusted_device_token = stored
+                elif may_enroll and self._persist_refresh and _may_try_enrolling():
+                    enroll_trusted_device(creds, base_url=self.base_url, client=self._refresher, after_refusal=True)
+            return bool(creds.trusted_device_token) and creds.trusted_device_token != refused
 
     # -- low-level request: one 401 -> refresh retry, one 403 -> device retry ----
     def _request(self, method: str, url: str, **kw) -> httpx.Response:
         extra = kw.pop("extra_headers", None)
-        resp = self._http.request(method, url, headers=self._headers(extra), **kw)
-        if resp.status_code == 401 and self._auto_refresh:
-            # Recover and retry once, mirroring the CLI's bridge client. Fresh
-            # tokens on disk (rotated by another process) win; otherwise spend
-            # our refresh token.
-            renewed = self._reload_credentials()
-            if not renewed and self._creds.refresh_token:
-                try:
-                    self._creds = refresh_credentials(
-                        self._creds, persist=self._persist_refresh, client=self._refresher
-                    )
-                    renewed = True
-                except CredentialsError:
-                    renewed = self._reload_credentials()
-                    if not renewed:
-                        raise
-            if renewed:
-                resp = self._http.request(method, url, headers=self._headers(extra), **kw)
-        if resp.status_code == 403 and self._renew_device_token(resp.text):
+        headers = self._headers(extra)
+        resp = self._http.request(method, url, headers=headers, **kw)
+        if resp.status_code == 401 and self._renew_token(_bearer(headers)):
+            headers = self._headers(extra)
+            resp = self._http.request(method, url, headers=headers, **kw)
+        if resp.status_code == 403 and self._renew_device_token(resp.text, headers):
             # The org requires Trusted Devices: retry once with the token the
             # store gained or this machine just enrolled.
             resp = self._http.request(method, url, headers=self._headers(extra), **kw)
@@ -586,11 +662,22 @@ class RemoteControlClient:
         body = {"session_id": session_id, "events": wrapped}
         return self._ok(self._request("POST", self._url(session_id, "events"), json=body), 200, 201)
 
-    def send_message(self, session_id: str, text: str, *, message_uuid: str | None = None) -> dict:
+    def send_message(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        message_uuid: str | None = None,
+        attachments: Iterable[dict] | None = None,
+    ) -> dict:
         """Send a user message (Claude Code stream-json ``user`` event) — what you
-        type at claude.ai/code. Pass ``message_uuid`` to keep a handle for
-        :meth:`cancel_queued_message`."""
-        return self.send_events(session_id, [cli_user_message(text, message_uuid=message_uuid)])
+        type at claude.ai/code. ``attachments`` are files stored with
+        :meth:`upload_file`, as it returned them: the worker fetches each and
+        gives it to Claude with the message. Pass ``message_uuid`` to keep a
+        handle for :meth:`cancel_queued_message`."""
+        return self.send_events(
+            session_id, [cli_user_message(text, message_uuid=message_uuid, attachments=attachments)]
+        )
 
     def send_raw(self, session_id: str, payload: dict) -> dict:
         """Send an arbitrary stream-json payload (advanced escape hatch)."""
@@ -599,7 +686,10 @@ class RemoteControlClient:
     def cancel_queued_message(self, session_id: str, message_uuid: str, *, timeout: float = 15.0) -> bool:
         """Withdraw a message the worker hasn't started on yet — one sent with
         ``message_uuid`` that is queued behind a running turn or prompt. True if
-        it was removed; False once a turn has picked it up."""
+        it was removed; False once a turn has picked it up. Current workers also
+        answer False for a message this library sent, and go on to read it: they
+        take it for a peer session's rather than a person's (API_REFERENCE.md
+        §2.3; seen on 2.1.355)."""
         response = self.request_control(session_id, "cancel_async_message", message_uuid=message_uuid, timeout=timeout)
         return bool(response.get("cancelled"))
 
@@ -649,19 +739,66 @@ class RemoteControlClient:
         (pair with :meth:`wait_control_response`)."""
         return self._send_control(session_id, subtype, **fields)[0]
 
-    def _control(self, session_id: str, subtype: str, timeout: float, **fields: Any) -> tuple[str, dict]:
+    def _control(
+        self, session_id: str, subtype: str, timeout: float, *, live: bool = False, **fields: Any
+    ) -> tuple[str, dict]:
         """Send a control and wait for its verdict: ``(request_id, verdict)``."""
-        request_id, ack = self._send_control(session_id, subtype, **fields)
-        verdict = self.wait_control_response(
-            session_id, request_id, timeout=timeout, after_sequence_num=_ack_sequence(ack)
-        )
+        if live:
+            request_id = f"{subtype}-{uuid.uuid4()}"
+            verdict = self._live_verdict(
+                session_id, cli_control_request(subtype, request_id=request_id, liveReply=True, **fields), timeout
+            )
+        else:
+            request_id, ack = self._send_control(session_id, subtype, **fields)
+            verdict = self.wait_control_response(
+                session_id, request_id, timeout=timeout, after_sequence_num=_ack_sequence(ack)
+            )
         if verdict is None:
             raise ControlTimeout(request_id, f"no answer to {subtype} within {timeout:g}s")
         if verdict.get("subtype") == "error":
             raise ControlRejected(str(verdict.get("error") or f"{subtype} rejected"), verdict.get("error_code"))
         return request_id, verdict
 
-    def request_control(self, session_id: str, subtype: str, *, timeout: float = 15.0, **fields: Any) -> dict:
+    def _live_verdict(self, session_id: str, request: dict, timeout: float) -> dict | None:
+        """Send a control whose answer only goes to whoever is watching, and
+        watch for it. The stream is opened first, since an answer sent while
+        nobody is attached is lost, and in full: ``control_only`` leaves live
+        answers out. A refusal may be stored instead; it comes the same way."""
+        newest = self.list_events(session_id, limit=1, sort_order="desc")
+        start = max((e.sequence_num or 0 for e in newest), default=0)
+        frames = self._sse_frames(
+            self._url(session_id, "events", "stream"),
+            lambda: ({"from_sequence_num": start}, {}),
+            reconnect=False, max_reconnects=0, heartbeats=True, silence=min(timeout, _STREAM_SILENCE_S),
+        )
+        try:
+            if next(frames, None) is None:  # the server speaks first (a keepalive): attached
+                raise httpx.RemoteProtocolError("the event stream closed as it opened")
+            self.send_events(session_id, [request])
+            deadline = time.monotonic() + timeout
+            try:
+                for frame in frames:
+                    try:
+                        ev = Event.from_wire(json.loads(frame.data or "{}"))
+                    except (json.JSONDecodeError, AttributeError):
+                        ev = Event(payload={})
+                    if (
+                        ev.type == RC.CONTROL_RESPONSE
+                        and ev.request_id == request["request_id"]
+                        and ev.source != "client"
+                    ):
+                        return ev.payload.get("response") or {}
+                    if time.monotonic() >= deadline:
+                        break
+            except httpx.TransportError:
+                pass  # silent, or cut off: the answer had only this way to come
+        finally:
+            frames.close()
+        return None
+
+    def request_control(
+        self, session_id: str, subtype: str, *, timeout: float = 15.0, live: bool = False, **fields: Any
+    ) -> dict:
         """Send a ``control_request`` and wait for the worker's verdict.
 
         Returns the verdict's ``response`` payload (``{}`` when it has none).
@@ -670,8 +807,15 @@ class RemoteControlClient:
         methods below wrap the subtypes worth having; this reaches the rest
         (``read_file``, ``file_suggestions``, ``mcp_status`` …, see
         API_REFERENCE.md).
+
+        ``live`` asks for an answer that is sent to the clients watching at
+        that moment and not stored in the session's log (``liveReply``).
+        ``mcp_status`` and ``read_file`` take it, and ``get_task_output``
+        answers no other way. Another subtype ignores it and answers as usual.
+        The clock is then only looked at as the stream carries something, so a
+        ``timeout`` can run up to 15 s over on a quiet session.
         """
-        return self._control(session_id, subtype, timeout, **fields)[1].get("response") or {}
+        return self._control(session_id, subtype, timeout, live=live, **fields)[1].get("response") or {}
 
     def wait_control_response(
         self,
@@ -721,12 +865,12 @@ class RemoteControlClient:
         return self.send_events(session_id, [req])
 
     def set_model(self, session_id: str, model: str) -> dict:
-        """Change the session's model (e.g. ``claude-opus-5-5``)."""
+        """Change the session's model (e.g. ``claude-opus-5-6``)."""
         req = cli_control_request("set_model", request_id=f"set-model-{uuid.uuid4()}", model=model)
         return self.send_events(session_id, [req])
 
     def set_permission_mode(self, session_id: str, mode: str) -> dict:
-        """Set permission mode: ``default`` | ``plan`` | ``acceptEdits`` | ``bypassPermissions``."""
+        """Set permission mode: ``default`` | ``auto`` | ``plan`` | ``acceptEdits`` | ``bypassPermissions``."""
         req = cli_control_request(
             "set_permission_mode", request_id=f"set-mode-{uuid.uuid4()}", mode=mode
         )
@@ -787,6 +931,15 @@ class RemoteControlClient:
         command = "ultracode" if ultracode else (effort or "auto")
         ack = self.send_message(session_id, f"/effort {command}")
         return {"via": "command", "ack": ack}
+
+    def set_fast_mode(self, session_id: str, on: bool, *, timeout: float = 15.0) -> None:
+        """Turn fast mode on or off for the session, as claude.ai's switch does
+        (Claude Code 2.1.340 and later). Fast mode is billed to usage credits.
+        Raises :class:`ControlRejected` when the worker can't, with its reason:
+        a model that has no fast mode, say, or an older Claude Code. The
+        ``fast_mode`` of :attr:`~claude_rc.events.Event.worker_state` says how
+        it stands."""
+        self.request_control(session_id, "apply_flag_settings", settings={"fastMode": bool(on)}, timeout=timeout)
 
     # -- asking the worker --------------------------------------------------
     def initialize(self, session_id: str, *, timeout: float = 15.0) -> dict:
@@ -859,6 +1012,16 @@ class RemoteControlClient:
         task reports ``task_notification`` with ``status: stopped``."""
         self.request_control(session_id, "stop_task", task_id=task_id, timeout=timeout)
 
+    def get_task_output(self, session_id: str, task_id: str, *, timeout: float = 15.0) -> dict:
+        """What a shell or Monitor task has printed so far: ``{output,
+        total_bytes, truncated}``, where ``output`` is the last 8 KiB at most
+        and ``total_bytes`` the size of it all. ``task_id`` is that of its
+        ``system/task_started`` event, and the task may have ended since. Costs
+        no model turn. Needs a worker that lists the capability
+        ``get_task_output_live_reply_v1`` (:attr:`~claude_rc.events.Event.capabilities`);
+        an older one refuses (:class:`ControlRejected`)."""
+        return self.request_control(session_id, "get_task_output", live=True, task_id=task_id, timeout=timeout)
+
     def mark_read(self, session_id: str, event_id: str | None = None) -> Any:
         """``POST /v1/code/sessions/{id}/mark_read`` — clear the session's
         ``unread`` flag, optionally naming the last event read (its
@@ -902,41 +1065,57 @@ class RemoteControlClient:
         reconnect: bool,
         max_reconnects: int,
         heartbeats: bool = False,
+        silence: float = _STREAM_SILENCE_S,
     ) -> Iterator[SSEFrame]:
         """The frames of one of the API's SSE streams, redialled as needed.
 
         ``resume()`` gives each dial's query params and extra headers, so a
         redial picks up from wherever the caller has read to. A dropped or
         silent connection redials with exponential backoff (``reconnect``),
-        and so does one the server closes. A connect refused for want of a
-        trusted device redials at once, ``reconnect`` or not, when a new device
-        token is in hand; any other refusal raises :class:`APIError`. With
-        ``heartbeats`` the server's keepalive comments come through too, as
-        empty frames.
+        and so do one the server closes and one it refuses for the moment (408,
+        429, 5xx). A connect refused for its token redials at once,
+        ``reconnect`` or not, when a new one is in hand: the login's (401) or
+        the trusted device's (403). Any other refusal raises
+        :class:`APIError`, and so does one that asks to be left alone for longer
+        than a redial would wait. With ``heartbeats`` the server's keepalive
+        comments come through too, as empty frames.
         """
         attempts = 0
+        renewed = False  # for the dial in hand: a second 401 in a row is not a stale token
         while True:
             params, extra = resume()
-            headers = self._headers({"Accept": "text/event-stream", **extra})
+            wait = 0.0
             try:
+                headers = self._headers({"Accept": "text/event-stream", **extra})
                 with self._http.stream(
                     "GET", url, headers=headers, params=params,
-                    timeout=httpx.Timeout(30.0, read=_STREAM_SILENCE_S),
+                    timeout=httpx.Timeout(30.0, read=silence),
                 ) as resp:
-                    if resp.status_code != 200:
+                    if resp.status_code == 200:
+                        renewed = False
+                        opened = time.monotonic()
+                        try:
+                            yield from parse_sse(iter_sse_lines(resp.iter_text()), heartbeats=heartbeats)
+                        finally:
+                            # One that only opens and closes must keep backing off.
+                            if time.monotonic() - opened >= _STREAM_STEADY_S:
+                                attempts = 0
+                    else:
                         body = resp.read().decode(errors="replace")
-                        if resp.status_code == 403 and self._renew_device_token(body):
+                        if resp.status_code == 401 and not renewed and self._renew_token(_bearer(headers)):
+                            renewed = True
+                            continue
+                        if resp.status_code == 403 and self._renew_device_token(body, headers):
                             continue  # redial with the new trusted-device token
+                        wait = _retry_after(resp)
                         raise APIError(resp.status_code, body, resp.headers.get("request-id"))
-                    attempts = 0
-                    yield from parse_sse(resp.iter_lines(), heartbeats=heartbeats)
-            except httpx.HTTPError:
-                if not reconnect or attempts >= max_reconnects:
+            except (httpx.HTTPError, APIError, CredentialsError) as e:
+                if not reconnect or attempts >= max_reconnects or not _is_transient(e) or wait > _MAX_WAIT_S:
                     raise
             if not reconnect:
                 return
             attempts += 1
-            _backoff_sleep(attempts)
+            time.sleep(max(wait, _backoff(attempts)))
 
     def stream_events(
         self,
@@ -958,15 +1137,17 @@ class RemoteControlClient:
         sequence number, and a ``catch_up_truncated`` frame (a gap in the replay)
         as an event of that type. The stream's other frames (``session_update``,
         ``delivery_update``, ``security_update``) are skipped. ``control_only``
-        asks the server for the control protocol alone: ``control_request`` and
-        ``control_response`` events.
+        asks the server for the control protocol alone: the stored
+        ``control_request`` and ``control_response`` events (a live answer, see
+        :meth:`request_control`, is left out).
 
         Resumes with both ``?from_sequence_num=`` and a ``Last-Event-ID`` header,
         de-duping by ``sequence_num``, so a dropped connection neither replays
         nor skips events. Reconnects with exponential backoff, also when the
-        stream has been silent for 45 s (it sends keepalives about every 15 s).
-        A connect refused for want of a trusted device reconnects at once (even
-        with ``reconnect=False``) when a new device token is in hand.
+        stream has been silent for 45 s (it sends keepalives about every 15 s)
+        and when the server is busy or failing (408, 429, 5xx). A connect
+        refused for an expired login or for want of a trusted device reconnects
+        at once (even with ``reconnect=False``) when a new token is in hand.
 
         ``keepalives`` passes each of those keepalives on as an event of type
         ``keepalive``, with nothing else in it. A quiet session's stream
@@ -1035,33 +1216,32 @@ class RemoteControlClient:
         text: str,
         *,
         print_stream: bool = False,
+        attachments: Iterable[dict] | None = None,
     ) -> list[Event]:
         """Send a message and stream until the session goes idle again.
 
         Returns every event received during the turn. This is the "ask and wait
         for the answer" pattern.
 
-        Nothing is lost to the gap between sending and connecting. :meth:`stream_events`
-        is a generator, so the HTTP connection only opens on the first iteration
-        below — *after* the send — but the stream is resumed from the newest
-        sequence number that existed beforehand, so the server replays anything
-        that happened in between. A dropped connection resumes the same way.
+        Nothing is lost to the gap between sending and connecting: the stream
+        starts from the message's own place in the log, which the send's ack
+        names, so the server replays whatever happened in between and nothing
+        from before. A dropped connection resumes the same way.
 
         The turn that ends is the next one to finish. A message sent while a
         turn is running usually joins that turn; when it waits for a turn of
         its own instead, this returns at the end of the running one.
         """
-        # Seed the resume cursor from the newest event so we only see new ones.
-        try:
-            history = self.list_events(session_id, limit=1, sort_order="desc")
-            start = max((e.sequence_num or 0) for e in history) if history else 0
-        except APIError:
-            start = 0
+        mine = str(uuid.uuid4())
+        sent = _ack_sequence(self.send_message(session_id, text, message_uuid=mine, attachments=attachments))
+        if sent is None:  # every ack so far had it; the log has it too
+            recent = self.list_events(session_id, limit=_VERDICT_SCAN, sort_order="desc")
+            sent = next((e.sequence_num for e in recent if e.id == mine and e.sequence_num), None)
+            if sent is None:
+                raise APIError(200, "the message was sent, but its place in the session's log can't be found")
 
         collected: list[Event] = []
-        stream = self.stream_events(session_id, from_sequence_num=start)
-        self.send_message(session_id, text)
-        for ev in stream:
+        for ev in self.stream_events(session_id, from_sequence_num=sent - 1):
             collected.append(ev)
             if print_stream and ev.role == "assistant":
                 t = ev.text()
@@ -1182,7 +1362,7 @@ class ManagedAgentsClient:
                 # instead of the APIError callers are told to expect.
                 body = resp.read().decode(errors="replace")
                 raise APIError(resp.status_code, body, resp.headers.get("request-id"))
-            for frame in parse_sse(resp.iter_lines()):
+            for frame in parse_sse(iter_sse_lines(resp.iter_text())):
                 if frame.is_heartbeat:
                     continue
                 try:

@@ -54,7 +54,8 @@ claude-rc events <id>            # recent history
 claude-rc watch <id>             # stream live, read-only
 claude-rc info <id>              # summary, context, plan usage, git changes
 claude-rc ask <id> "question"    # side question
-claude-rc send <id> "message"    # send a message, print the reply
+claude-rc send <id> "message"    # send a message, print the reply (--file attaches one)
+claude-rc output <id> <task>     # what a background command has printed so far
 claude-rc repl <id>              # interactive chat
 claude-rc rename <id> "title"    # retitle
 claude-rc pin <id>               # pin in claude.ai/code's sidebar (unpin undoes it)
@@ -90,7 +91,12 @@ It's a standard-library `http.server` (no new dependencies) that proxies the
 `RemoteControlClient`. It speaks to the private API with *your* OAuth token and
 does no auth of its own, so it binds to `127.0.0.1` by default. Pass
 `--host 0.0.0.0` only if you accept that anyone who can reach it can steer your
-sessions. You can also run it programmatically:
+sessions. On `127.0.0.1` it keeps out the other sites open in the same browser,
+and so answers under no host name but `localhost`. Behind a proxy, pass the
+proxy's name (`--allow-host box.example.net`) and have it leave the `Host` header
+unchanged (nginx: `proxy_set_header Host $http_host`). With `--host 0.0.0.0`,
+name the hosts too: without a list, any name will do, one that a hostile site
+points at you included. You can also run it programmatically:
 
 ```python
 from claude_rc import serve_webui
@@ -137,7 +143,7 @@ and `tags` holds `ui:pinned` for a pinned session.
 ### Messages
 
 ```python
-# ask and wait for the answer: sends, streams from the pre-send cursor,
+# ask and wait for the answer: sends, streams from the message on,
 # and returns the turn's events once it ends
 events = rc.send_and_collect(sid, "summarize the current diff", print_stream=True)
 
@@ -148,12 +154,16 @@ for ev in rc.stream_events(sid):
     if ev.type == "result":
         break
 
-# withdraw a message before the worker starts on it
-import uuid
-mid = str(uuid.uuid4())
-rc.send_message(sid, "actually, run the linter too", message_uuid=mid)
-rc.cancel_queued_message(sid, mid)    # True while it was still queued
+# attach files: stored with your login, then fetched by the worker
+stored = rc.upload_file("plot.png", open("plot.png", "rb").read())
+rc.send_message(sid, "what is wrong with this plot?", attachments=[stored])
 ```
+
+Current workers take this library's messages for a peer session's, not a
+person's ([API_REFERENCE.md §2.3](./API_REFERENCE.md#23-anthropic-beta-matrix)).
+They answer them, but a slash command sent as text is not run (Claude reads it
+as words), and `cancel_queued_message` can no longer withdraw a message (it
+returns `False`).
 
 Relaying a stream? `stream_events(sid, keepalives=True)` also yields the
 server's heartbeat (every ~15 s) as a `keepalive` event: write your own, and
@@ -177,9 +187,10 @@ for ev in rc.stream_events(sid):
 
 ```python
 rc.interrupt(sid)
-rc.set_model(sid, "claude-opus-5-5")
+rc.set_model(sid, "claude-opus-5-6")
 rc.set_permission_mode(sid, "acceptEdits")
 rc.set_effort(sid, "high", wait=6.0)    # low|medium|high|xhigh|max, or None = auto
+rc.set_fast_mode(sid, True)             # billed to usage credits; ControlRejected if it can't be had
 ```
 
 ### Worker queries
@@ -194,10 +205,14 @@ rc.side_question(sid, "what are you stuck on?")
 rc.get_context_usage(sid)         # {totalTokens, maxTokens, percentage, categories…}
 rc.get_usage(sid)                 # plan limits: rate_limits.limits[{kind, percent, resets_at}]
 rc.get_workspace_diff(sid)        # {stats: {filesCount, linesAdded, linesRemoved}, …} | None
-rc.stop_task(sid, "b5rkopq8x")    # task_id from a system/task_started event
+
+# a background command, by the task_id of its system/task_started event
+rc.get_task_output(sid, "b5rkopq8x")["output"]    # the last 8 KiB it printed
+rc.stop_task(sid, "b5rkopq8x")
 
 # any other control subtype (see API_REFERENCE.md §3.2)
 rc.request_control(sid, "mcp_status")
+rc.request_control(sid, "mcp_status", live=True)  # to whoever is watching, not logged
 ```
 
 ### Hosting a session
@@ -298,7 +313,7 @@ from claude_rc import ManagedAgentsClient
 
 ma = ManagedAgentsClient(api_key="sk-ant-...")
 agent = ma.create_agent(
-    name="A", model="claude-opus-5-5", tools=[{"type": "agent_toolset_20260401"}]
+    name="A", model="claude-opus-5-6", tools=[{"type": "agent_toolset_20260401"}]
 )
 env = ma.create_environment(
     name="e", config={"type": "cloud", "networking": {"type": "unrestricted"}}
@@ -332,7 +347,8 @@ types are `user`, `assistant`, `result` (turn complete), `control_request` /
 | `ev.is_blocking_control` | A worker prompt waiting on you (never a controller's own request) |
 | `ev.settles_prompt` | That prompt is over: a controller answered it, or the worker withdrew it |
 | `ev.request_id` | The id a `control_request` carries, a `control_response` answers, or a cancel withdraws |
-| `ev.worker_state` | `{model, effort, permission_mode, claude_code_version}`, from a `system` `init` or `status` event |
+| `ev.worker_state` | `{model, effort, permission_mode, claude_code_version, fast_mode}`, from a `system` `init` or `status` event |
+| `ev.capabilities` | What the worker can do beyond the basics, from a `system` `init` event |
 | `ev.attestation` | `"UNSPECIFIED"`, `"VERIFIED"`, `"ABSENT"`… (Trusted Devices) |
 
 ## How it works
@@ -402,7 +418,8 @@ has the details.
   (`RemoteControlWorker` on a live Claude Code session's id) evicts that worker.
 - **Worker queries leave a trace.** `ask`, `info`, `side_question` and `get_*`
   leave a `control_request` / `control_response` pair in the event log, as
-  claude.ai's own attach does. A side question also costs a model call.
+  claude.ai's own attach does (a live one, `get_task_output` included, only the
+  request). A side question also costs a model call.
 - **Your login can change on disk.** A token refresh rewrites the stored login,
   and a Trusted Devices enrollment emails the account owner; see
   [Credentials](#credentials).
