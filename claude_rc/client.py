@@ -2,9 +2,8 @@
 
 Two entry points:
 
-* :class:`RemoteControlClient` — talks to ``/v1/code/sessions`` with a claude.ai
-  OAuth token, exactly like the claude.ai/code web app. Use it to list, steer,
-  and observe Claude Code sessions running on a machine that started
+* :class:`RemoteControlClient` — talks to ``/v1/code/sessions`` with Claude Code's
+  OAuth login. Use it to list, steer and observe sessions on a machine running
   ``claude remote-control`` (or ``claude --remote-control``).
 
 * :class:`ManagedAgentsClient` — talks to the public ``/v1/sessions`` Managed
@@ -60,8 +59,8 @@ DEFAULT_BASE_URL = "https://api.anthropic.com"
 CCR_BETA = "ccr-byoc-2025-07-29"
 MANAGED_AGENTS_BETA = "managed-agents-2026-04-01"
 ANTHROPIC_VERSION = "2023-06-01"
-# Kept for compatibility with older workers. The server assigns message origin.
-# On 2026-11-19 a 2.1.328 worker read library sends as peer messages.
+# Kept for older workers. With Claude Code OAuth the server omits the
+# platform from messages to a bridge and identifies the sender as a peer (§2.3).
 CLIENT_PLATFORM = "web_claude_ai"
 USER_AGENT = f"claude-rc-api-python/{__version__}"
 # The session tag claude.ai/code shows as a pin.
@@ -236,6 +235,11 @@ class RemoteControlClient:
 
     This plays the same role as the browser at claude.ai/code: it does not run
     Claude, it *steers* a session that is running on someone's machine.
+
+    Messages use Claude Code OAuth by default and arrive as peer messages.
+    For a person's own input, ``as_user=True`` sends ``user`` events through a
+    headless browser with a separate web login (``claude-rc browser-login``).
+    Controls, reads, uploads and worker operations still use Claude Code OAuth.
     """
 
     def __init__(
@@ -250,8 +254,13 @@ class RemoteControlClient:
         persist_refresh: bool = True,
         client_id: str | None = None,
         timeout: float = 30.0,
+        as_user: bool = False,
     ):
         self.base_url = base_url.rstrip("/")
+        if as_user and self.base_url not in (DEFAULT_BASE_URL, "https://claude.ai"):
+            raise ValueError("as_user requires Anthropic's Remote Control service")
+        self.as_user = as_user
+        self._timeout = timeout
         self._creds = credentials or load_credentials(credentials_path)
         # Where rotated tokens are re-read from: the path given, else a
         # non-default file explicit credentials came from, else (None) the
@@ -653,6 +662,7 @@ class RemoteControlClient:
         Body is ``{session_id, events:[{payload: <event+uuid>}]}`` — each event is
         wrapped in ``payload`` and given a ``uuid`` if it lacks one (matching the CLI).
         The ack is ``{results: [{event_id, sequence_num, duplicate}], attestation_feedback}``.
+        In ``as_user`` mode, send user messages separately from control events.
         """
         wrapped = []
         for e in events:
@@ -660,6 +670,12 @@ class RemoteControlClient:
                 e = {**e, "uuid": str(uuid.uuid4())}
             wrapped.append({"payload": e})
         body = {"session_id": session_id, "events": wrapped}
+        if self.as_user and any(row["payload"].get("type") == RC.USER for row in wrapped):
+            if not all(row["payload"].get("type") == RC.USER for row in wrapped):
+                raise ValueError("send browser messages and OAuth controls in separate batches")
+            from .browser import browser_request
+
+            return browser_request(body, self._org_uuid, self._timeout)
         return self._ok(self._request("POST", self._url(session_id, "events"), json=body), 200, 201)
 
     def send_message(
@@ -670,10 +686,10 @@ class RemoteControlClient:
         message_uuid: str | None = None,
         attachments: Iterable[dict] | None = None,
     ) -> dict:
-        """Send a user message (Claude Code stream-json ``user`` event) — what you
-        type at claude.ai/code. ``attachments`` are files stored with
-        :meth:`upload_file`, as it returned them: the worker fetches each and
-        gives it to Claude with the message. Pass ``message_uuid`` to keep a
+        """Send a stream-json ``user`` event. The default sender is a peer
+        session. Use ``RemoteControlClient(as_user=True)`` for human input.
+        Pass files returned by :meth:`upload_file` as ``attachments``. The worker
+        fetches each one for Claude. Pass ``message_uuid`` to keep a
         handle for :meth:`cancel_queued_message`."""
         return self.send_events(
             session_id, [cli_user_message(text, message_uuid=message_uuid, attachments=attachments)]
@@ -686,10 +702,8 @@ class RemoteControlClient:
     def cancel_queued_message(self, session_id: str, message_uuid: str, *, timeout: float = 15.0) -> bool:
         """Withdraw a message the worker hasn't started on yet — one sent with
         ``message_uuid`` that is queued behind a running turn or prompt. True if
-        it was removed; False once a turn has picked it up. Current workers also
-        answer False for a message this library sent, and go on to read it: they
-        take it for a peer session's rather than a person's (API_REFERENCE.md
-        §2.3; seen on 2.1.355)."""
+        it was removed; False once a turn has picked it up. Workers also
+        answer False for peer messages sent with Claude Code OAuth (§2.3)."""
         response = self.request_control(session_id, "cancel_async_message", message_uuid=message_uuid, timeout=timeout)
         return bool(response.get("cancelled"))
 

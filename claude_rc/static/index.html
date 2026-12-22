@@ -439,6 +439,7 @@ async function loadWhoami() {
   const w = $("whoami");
   try {
     const me = await api("/api/whoami");
+    $("composer-text").placeholder = me.as_user ? "Message as yourself" : "Message as a peer session";
     const bad = !me.logged_in || me.expired || !me.org_uuid_present;
     w.className = "side-foot" + (bad ? " bad" : "");
     w.textContent = !me.logged_in ? "not logged in"

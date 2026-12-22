@@ -343,6 +343,7 @@ class _Handler(BaseHTTPRequestHandler):
         org = load_org_uuid()
         return {
             "logged_in": True,
+            "as_user": self.rc.as_user,
             "expired": creds.is_expired(),
             "scopes": creds.scopes,
             "subscription": creds.subscription_type,

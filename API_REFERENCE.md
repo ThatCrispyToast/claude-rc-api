@@ -121,7 +121,7 @@ path), so a missing UUID is not fatal.
 Authorization:              Bearer <accessToken>
 Content-Type:               application/json
 anthropic-version:          2023-06-01                 # all these private paths need
-anthropic-client-platform:  web_claude_ai              # LOAD-BEARING on event ingest — see §2.3
+anthropic-client-platform:  web_claude_ai              # compatibility with older workers, see §2.3
 x-organization-uuid:        <organizationUuid>         # optional on /v1/code/*
 anthropic-beta:             ccr-byoc-2025-07-29         # only on the CLI's /v1/sessions compat path; /v1/code/* needs none
 X-Trusted-Device-Token:     <token>                    # only if org requires Trusted Devices
@@ -161,14 +161,31 @@ Content-Type:      application/json
 | `files-api-2025-04-14` | `/v1/files` (both modes) |
 | `oidc-federation-2026-04-01` | enterprise WIF/OIDC token exchange |
 
-Message origin is assigned by the server. On 2026-11-19 a 2.1.328 worker
-received messages from this library without a `client_platform` and treated
-them as peer messages. It answered ordinary text and handled `/context` as a
-model turn. The platform header used since 0.2.1 had helped older workers.
-An accepted POST only confirms delivery. Use the session on claude.ai/code
-or in the Claude app to send as a person and run supported slash commands.
-A 2.1.355 worker still treats them so (2026-12-22): it answers, and reads
-attached files, but the controls over waiting messages pass them by.
+**Message origin.** The server assigns the sender class of a Remote Control
+message. In one bridge session on 2026-12-22, all of these sent a `user` event
+with `message.role: "user"`. The worker stream (§5.2) distinguished them.
+
+| Sender | Envelope `sender_class` | Payload `client_platform` |
+|---|---|---|
+| This library with Claude Code OAuth, on either `api.anthropic.com` or `claude.ai` | `SENDER_CLASS_CLAUDE_CODE_TOKEN` | absent |
+| Claude Code 2.1.355's own `claude -p --cloud` | `SENDER_CLASS_CLAUDE_CODE_TOKEN` | absent |
+| `RemoteControlClient(as_user=True)` with a signed-in browser on `claude.ai` | `SENDER_CLASS_PERSON_APP` | `web_claude_ai` |
+
+The library and browser both sent `anthropic-client-platform: web_claude_ai`.
+The controller's history included the platform when present, but omitted
+`sender_class`. An accepted POST only confirms ingestion.
+
+**Optional user messages** (`RemoteControlClient(as_user=True)`). Run
+`claude-rc browser-login` to sign in to claude.ai separately. Thereafter each
+batch of `user` events goes to `https://claude.ai/v1/code/sessions/{id}/events`
+from a headless Chromium page on that origin. The body and ack are the ones
+in §3.2. Chromium supplies the web login. A browser failure never opens a
+window or retries with OAuth. Other calls still use §2.1. See
+[setup and profile storage](./README.md#send-as-yourself).
+
+Claude Code 2.1.328 and 2.1.355 treated Claude Code OAuth messages as peer messages.
+The latter answered and read attached files, but the controls over waiting
+messages passed them by.
 `cancel_async_message` answers `{cancelled: false}` and the message is read all
 the same, `update_queued_message` answers `unsupported`, an `interrupt` with
 `cancel_queued` leaves them waiting, and the turn's `result` carries no
@@ -178,7 +195,8 @@ the same, `update_queued_message` answers `unsupported`, an `interrupt` with
 
 ## 3. Remote Control API (mode A — the controller surface)
 
-Base: `https://api.anthropic.com`. All calls use the Mode-A headers from §2.1.
+Base: `https://api.anthropic.com`. Calls use the Mode-A headers from §2.1
+except for the optional browser sends in §2.3.
 `{id}` is a `cse_…` session id. Everything marked *verified* was exercised live
 against Claude Code **2.1.301** workers on 2026-10-16; the rest is read from the
 binary. Rechecked against **2.1.322** on 2026-11-10 and **2.1.355** on
@@ -355,14 +373,14 @@ worker's dispatch table** (each verified live unless noted):
 | `request.subtype` | fields | verdict `response` / notes |
 |---|---|---|
 | `initialize` | `supportedDialogKinds?` | `{claude_code_version, current_model, current_permission_mode, commands, agents, models, pid, inbound_read_receipts, …}`, with `pending_permission_requests` / `pending_user_dialog_requests` beside it. claude.ai sends it on every attach (often twice) and the worker answers each with a fresh `system/init`. |
-| `interrupt` | `cancel_queued?`, `spare_background_tasks?` | stops the running turn (jumps the queue). claude.ai has been seen to send `cancel_queued: true`, to drop the waiting messages too (not this library's: §2.3). From the binary: `spare_background_tasks` leaves background agents running |
+| `interrupt` | `cancel_queued?`, `spare_background_tasks?` | stops the running turn (jumps the queue). claude.ai has been seen to send `cancel_queued: true`, to drop queued messages too (peer messages stay queued, §2.3). From the binary: `spare_background_tasks` leaves background agents running |
 | `set_model` | `model` (`null`/`"default"` = default) | may post `system/informational` notices, and a success may carry `{model}` (2.1.322); `only_if_model_is_current` is refused over RC |
 | `set_permission_mode` | `mode` (`default` \| `auto` \| `plan` \| `acceptEdits` \| `bypassPermissions`) | |
 | `apply_flag_settings` | `settings: {effortLevel?, ultracode?}`, or `{fastMode}` alone — nothing else over RC | `effortLevel` ∈ `low` `medium` `high` `xhigh` `max`, `null` = auto; anything else → `"unrecognized effortLevel"`. **Session-scoped**: re-emits `system/init` with the new `effort`, persists nothing. This is how the CLI's `/effort` reaches a worker — there is no `set_effort` subtype. ⚠️ Refused by RC workers through at least 2.1.212 (`"REPL bridge does not handle…"`); `RemoteControlClient.set_effort()` falls back to the `/effort` slash command there. **`fastMode`** (boolean; 2.1.340 and later, capability `remote_control_fast_mode_v1`) is claude.ai's Fast mode switch, `set_fast_mode()`. It is refused beside another key, and with the reason when it can't be had (`"this session's model has no fast mode"`); `system/init` reports `fast_mode_state` (`on` \| `off` \| `cooldown`) and `fast_mode_disabled_reason`. |
 | `set_max_thinking_tokens` | `max_thinking_tokens` (int \| null), `thinking_display?` | unverified |
 | `side_question` | `question`, `history?: [{question, response, fallback_notice?}]` | `{response: string \| null, synthetic: bool}` — claude.ai's "btw": answered from the conversation without interrupting the turn or entering the transcript (one model call; ~2–3 s on Haiku). `null` = nothing to answer from (empty conversation); `synthetic: true` carries a canned "(No answer available…)". Progress posts as `system/control_request_progress`; 11-minute deadline; `control_cancel_request` ends it with error `"Side question cancelled"`. |
-| `cancel_async_message` | `message_uuid` | `{cancelled: bool, message_uuid?}` — withdraws a controller's queued user message (its payload `uuid`); `false` once a turn picked it up, and for this library's (§2.3) |
-| `update_queued_message` | `message_uuid`, and `priority: now \| next \| later` or `before_message_uuid` | `{outcome: applied \| already \| too_late \| unsupported}` — moves a waiting message, `now` being claude.ai's Send now (2.1.346 and later, capability `update_queued_message_v1`). Only `unsupported` was seen from here (§2.3) |
+| `cancel_async_message` | `message_uuid` | `{cancelled: bool, message_uuid?}` — withdraws a controller's queued user message (its payload `uuid`); `false` once a turn picked it up, and for peer messages (§2.3) |
+| `update_queued_message` | `message_uuid`, and `priority: now \| next \| later` or `before_message_uuid` | `{outcome: applied \| already \| too_late \| unsupported}` — moves a waiting message, `now` being claude.ai's Send now (2.1.346 and later, capability `update_queued_message_v1`). Peer messages returned `unsupported` (§2.3) |
 | `stop_task` | `task_id` | `{}` — the task posts `task_updated` (`killed`) → `task_notification` (`stopped`); unknown ids are acked too |
 | `background_tasks` | `tool_use_id?` | backgrounds the running foreground shell task (`{backgrounded}`), or all of them — unverified |
 | `get_task_output` | `task_id`, `liveReply: true` | `{output, total_bytes, truncated, task_id}` — the end of what a shell or Monitor task has printed, 8 KiB at most, while it runs or after (its last line is then `[exited with code 0]`). An id it doesn't know reads as empty. Over RC it only answers live (below; without `liveReply`, error_code `unavailable_on_connection`), from 2.1.341, capability `get_task_output_live_reply_v1`. From the binary: given an *agent's* task id (`agent_messages_v1`), live replies carry that agent's messages instead, paged by `after` / `before` and kept coming with `follow` |
@@ -436,11 +454,11 @@ moved on); or the turn's `result` arrives. `Event.settles_prompt` is true for
 the first two.
 
 **Slash commands as user messages** run only when the server stamps the message
-as a person's (§2.3). From this library they no longer do: a 2.1.355 worker gave
-`/context` to Claude as words, which cost a model turn (verified 2026-12-22).
-A person's runs, as this library's did on 2026-07-17: the worker executes the
-text as a **local command** — zero cost, `num_turns: 0`, no API call; the transcript
-gains the synthetic `<command-name>` user events plus a synthetic assistant echo
+as a person's (§2.3). A 2.1.355 worker gave `/context` sent with Claude Code
+OAuth to Claude as words, which cost a model turn (verified 2026-12-22).
+When the worker executes a **local command**, the result shows `num_turns: 0`
+and there is no model call. The transcript gains the synthetic `<command-name>`
+user events plus a synthetic assistant echo
 of the command output. Semantics are exactly "typed at that terminal" — so
 `/effort <level>` **persists that machine's default** for the model, unlike the
 `apply_flag_settings` control.
@@ -807,8 +825,8 @@ down this stream, never the worker's own events.
   sent while no worker was attached is delivered when one connects, and so
   are the `initialize` requests of a controller that opened the session
   meanwhile.
-- What arrives: `user` messages (the payload gains `client_platform`,
-  `server_received_wall_ms`, `trace_context`, and `file_attachments` when
+- What arrives: `user` messages (the payload gains `server_received_wall_ms`,
+  `trace_context`, sometimes `client_platform` (§2.3), and `file_attachments` when
   files were attached: below); `control_request`s (§3.2's
   table is what Claude Code serves; a worker answers what it can and refuses
   the rest); the `control_response` that answers one of the worker's own

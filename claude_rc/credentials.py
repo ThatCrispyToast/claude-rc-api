@@ -6,9 +6,8 @@ tokens in ``~/.claude/.credentials.json`` (on macOS, in the login Keychain item
 organization UUID that the API requires as the ``x-organization-uuid`` header)
 in ``~/.claude.json``.
 
-This module reads those stores so a third-party program can authenticate exactly
-the way the claude.ai/code web app does, and refreshes the access token against
-``POST https://platform.claude.com/v1/oauth/token`` when it has expired.
+This module reuses the CLI login and refreshes expired access tokens with
+``POST https://platform.claude.com/v1/oauth/token``.
 
 All of the constants below were reverse-engineered from the CLI binary:
 

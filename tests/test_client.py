@@ -1053,6 +1053,7 @@ def _bare_rc_with(creds, http):
     rc._auto_refresh = False
     rc.base_url = "https://api.anthropic.com"
     rc._org_uuid = None
+    rc.as_user = False
     rc._http = http
     rc._refresher = http
     rc._renewal = _Renewal()
@@ -2100,7 +2101,8 @@ class _CliRC:
     def __init__(self, answers):
         self.answers, self.calls = answers, []
 
-    def __call__(self):
+    def __call__(self, *, as_user=False):
+        self.as_user = as_user
         return self
 
     def __enter__(self):

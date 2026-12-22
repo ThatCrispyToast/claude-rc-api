@@ -9,6 +9,14 @@ does. The library can also take the other side and
 [host a session](#hosting-a-session) that claude.ai/code then steers. The
 protocol is written up in [`API_REFERENCE.md`](./API_REFERENCE.md).
 
+> [!IMPORTANT]
+> **By default, Claude Code treats your messages as coming from another
+> session.** Workers can hold these messages or read slash
+> commands as ordinary text. To send your own input as a person, use the
+> [optional browser workaround](#send-as-yourself). **It requires a separate
+> claude.ai sign-in.** Only `claude-rc browser-login` opens a sign-in window.
+> After login, sends run without a window. Peer delivery stays the default.
+
 > [!WARNING]
 > Unofficial and unsupported. The endpoints are private (`api.anthropic.com`),
 > reconstructed from the CLI binary, and can change or break at any time. Use
@@ -44,6 +52,63 @@ uvx --from "claude-rc-api[cli] @ git+https://github.com/ThatCrispyToast/claude-r
 The client finds that login on its own. [Credentials](#credentials) covers
 where it looks and how to override it.
 
+### Send as yourself
+
+The Remote Control server identifies Claude Code's login as a peer even
+when the message has `role: "user"`. The same request from a signed-in web
+browser arrives as a person ([live comparison](./API_REFERENCE.md#23-anthropic-beta-matrix)).
+Use this workaround for your own input. Keep automated messages on the default
+client.
+
+1. Keep your existing Claude Code login. Install the optional browser extra
+   and Chromium in the same environment as the library.
+   ```bash
+   pip install "claude-rc-api[browser,cli] @ git+https://github.com/ThatCrispyToast/claude-rc-api"
+   python -m playwright install chromium
+   ```
+2. Run **`claude-rc browser-login`** on a machine with a display. Sign in
+   to claude.ai with the **same account and organization** in the dedicated
+   Chromium window, then close that window. The command checks that the saved
+   login can read the session list headlessly.
+3. Opt in explicitly for each client or CLI invocation. Set `sid` to the
+   session ID from `claude-rc list`.
+   ```bash
+   claude-rc send --as-user "$sid" "review the diff"
+   claude-rc repl --as-user "$sid"
+   claude-rc web --as-user    # prints the panel URL without opening a window
+   ```
+
+```python
+from claude_rc import RemoteControlClient
+
+with RemoteControlClient(as_user=True) as rc:
+    rc.send_message(sid, "review the diff")
+```
+
+**No browser window opens on send, even if the login expires.** Each message
+batch starts headless Chromium, posts to claude.ai and closes it. If sign-in
+or browser verification is required, the send fails. Run `claude-rc browser-login`
+again to renew access. There is no automatic retry as a peer. A network failure
+can happen after the server accepted the message, so check the transcript
+before resending.
+
+The live check used Linux Chromium's headless Ozone backend with no display.
+Other platforms use Chromium's standard headless mode. If the service asks for
+verification on every headless launch, user delivery is unavailable there.
+
+Only `user` events go through Chromium, including messages from
+`send_and_collect` and the web panel. Send controls in separate batches.
+Reads, controls and file transfers keep using Claude Code OAuth.
+
+> [!WARNING]
+> **The browser profile holds a separate signed-in session.** Protect
+> `~/.config/claude-rc/browser` as you would your login. Signing out of
+> Claude Code leaves the web login in place. Set `CLAUDE_RC_BROWSER_PROFILE`
+> to use a different dedicated directory and `CLAUDE_RC_CHROMIUM` to use an
+> installed Chromium executable. Use the same settings for login and sends.
+> Only one process can use the profile at a time. Anyone with access to
+> `claude-rc web --as-user` can send as you.
+
 ## CLI
 
 ```bash
@@ -54,6 +119,7 @@ claude-rc events <id>            # recent history
 claude-rc watch <id>             # stream live, read-only
 claude-rc info <id>              # summary, context, plan usage, git changes
 claude-rc ask <id> "question"    # side question
+claude-rc browser-login          # optional separate login for --as-user
 claude-rc send <id> "message"    # send a message, print the reply (--file attaches one)
 claude-rc output <id> <task>     # what a background command has printed so far
 claude-rc repl <id>              # interactive chat
@@ -159,11 +225,10 @@ stored = rc.upload_file("plot.png", open("plot.png", "rb").read())
 rc.send_message(sid, "what is wrong with this plot?", attachments=[stored])
 ```
 
-Current workers take this library's messages for a peer session's, not a
-person's ([API_REFERENCE.md §2.3](./API_REFERENCE.md#23-anthropic-beta-matrix)).
-They answer them, but a slash command sent as text is not run (Claude reads it
-as words), and `cancel_queued_message` can no longer withdraw a message (it
-returns `False`).
+With the default Claude Code login, workers may hold messages, read slash
+commands as text and return `False` from `cancel_queued_message` even while a
+message is waiting. See [Send as yourself](#send-as-yourself) for the separate
+login required by `RemoteControlClient(as_user=True)`.
 
 Relaying a stream? `stream_events(sid, keepalives=True)` also yields the
 server's heartbeat (every ~15 s) as a `keepalive` event: write your own, and
@@ -363,8 +428,10 @@ your script ──► POST /v1/code/sessions/{id}/events           send a messag
             ◄── GET  /v1/code/sessions/{id}/events/stream    read the reply (SSE)
 ```
 
-Each request carries the claude.ai OAuth Bearer token and an
-`x-organization-uuid` header.
+By default requests carry the Claude Code OAuth bearer token and an
+`x-organization-uuid` header when available. With `as_user=True`, message
+POSTs use the browser's own session on `https://claude.ai`. The library
+leaves the cookies in Chromium.
 
 `RemoteControlWorker` plays the other role, the local process's. It creates a
 session and claims its worker seat with the same OAuth token, and from then on
@@ -436,6 +503,7 @@ uv run --extra test pytest -q       # offline: no network, no credentials
 claude_rc/
   credentials.py   # OAuth load + refresh (file or macOS Keychain), org uuid
   client.py        # RemoteControlClient (mode A) + ManagedAgentsClient (mode B)
+  browser.py       # optional interactive login and headless user messages
   worker.py        # RemoteControlWorker: the worker side of a session
   events.py        # Event model + builders for both wire formats, both sides
   sse.py           # dependency-free SSE parser

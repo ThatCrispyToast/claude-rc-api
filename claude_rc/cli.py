@@ -8,6 +8,7 @@
     claude-rc info <session_id>      # summary, context, plan usage, git changes
     claude-rc ask <session_id> "what are you stuck on?"   # side question
     claude-rc send <session_id> "run the tests"   # send a message, print the reply (--file attaches one)
+    claude-rc browser-login          # optional web login for --as-user
     claude-rc output <session_id> <task_id>       # what a background command has printed
     claude-rc repl <session_id>      # interactive chat with a live session
     claude-rc rename <session_id> "new title"
@@ -205,13 +206,22 @@ def cmd_pin(args) -> int:
     return 0
 
 
+def cmd_browser_login(args) -> int:
+    from .browser import browser_login
+
+    print("Sign in to claude.ai with your Claude Code account, then close the dedicated browser window.", flush=True)
+    browser_login(load_org_uuid())
+    print("Headless access verified. Use --as-user with send, repl or web. The default is still peer delivery.")
+    return 0
+
+
 def cmd_send(args) -> int:
     try:
         files = [(Path(f).name, Path(f).read_bytes()) for f in args.file]
     except OSError as e:
         _print(_esc(f"cannot attach {e.filename}: {e.strerror}"))
         return 1
-    with RemoteControlClient() as rc:
+    with RemoteControlClient(as_user=args.as_user) as rc:
         stored = [rc.upload_file(name, data) for name, data in files]
         for e in rc.send_and_collect(args.session_id, args.message, attachments=stored):
             _render_event(e)
@@ -229,7 +239,7 @@ def cmd_output(args) -> int:
 
 def cmd_repl(args) -> int:
     _print("REPL — type a message and press enter; Ctrl-D to quit.")
-    with RemoteControlClient() as rc:
+    with RemoteControlClient(as_user=args.as_user) as rc:
         while True:
             try:
                 text = input("you> ")
@@ -245,13 +255,15 @@ def cmd_repl(args) -> int:
 def cmd_web(args) -> int:
     from .webui import serve
 
-    serve(
-        host=args.host,
-        port=args.port,
-        open_browser=not args.no_open,
-        verbose=args.verbose,
-        allow_hosts=args.allow_host,
-    )
+    with RemoteControlClient(as_user=args.as_user) as rc:
+        serve(
+            host=args.host,
+            port=args.port,
+            client=rc,
+            open_browser=not (args.no_open or args.as_user),
+            verbose=args.verbose,
+            allow_hosts=args.allow_host,
+        )
     return 0
 
 
@@ -330,6 +342,9 @@ def build_parser() -> argparse.ArgumentParser:
         pp.add_argument("session_id")
         pp.set_defaults(func=cmd_pin)
 
+    sub.add_parser("browser-login", help="sign in to claude.ai in a dedicated window for --as-user").set_defaults(
+        func=cmd_browser_login
+    )
     ps = sub.add_parser("send", help="send a message and print the reply")
     ps.add_argument("session_id")
     ps.add_argument("message")
@@ -354,6 +369,10 @@ def build_parser() -> argparse.ArgumentParser:
     pweb.add_argument("--no-open", action="store_true", help="don't open a browser window")
     pweb.add_argument("--verbose", action="store_true", help="log HTTP requests")
     pweb.set_defaults(func=cmd_web)
+    for command in (ps, pr, pweb):
+        command.add_argument("--as-user", action="store_true",
+                             help="send your own messages via headless Chromium (requires browser-login, "
+                                  "default: send as a peer with Claude Code OAuth)")
     return p
 
 
@@ -362,7 +381,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         return args.func(args)
     except CredentialsError as e:
-        _print(f"auth error: {e}")
+        _print(_esc(f"auth error: {e}"))
         return 1
     except (ControlRejected, ControlTimeout) as e:
         _print(_esc(f"worker: {e}"))

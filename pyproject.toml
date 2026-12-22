@@ -23,6 +23,7 @@ Repository = "https://github.com/ThatCrispyToast/claude-rc-api"
 Issues = "https://github.com/ThatCrispyToast/claude-rc-api/issues"
 
 [project.optional-dependencies]
+browser = ["playwright>=1.50"]
 cli = ["rich>=13.0"]
 test = ["pytest>=8.0"]
 
