@@ -17,14 +17,6 @@ protocol is written up in [`API_REFERENCE.md`](./API_REFERENCE.md).
 > claude.ai sign-in.** Only `claude-rc browser-login` opens a sign-in window.
 > After login, sends run without a window. Peer delivery stays the default.
 
-> [!WARNING]
-> Unofficial and unsupported. The endpoints are private (`api.anthropic.com`),
-> reconstructed from the CLI binary, and can change or break at any time. Use
-> your own account, at your own risk.
-
-> [!NOTE]
-> A notable portion of this project is AI-generated. While the relevant code has been appropriately reviewed and tested, you should still operate at your own discretion.
-
 ## Install
 
 ```bash
